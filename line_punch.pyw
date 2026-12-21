@@ -24,6 +24,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime
 from tkinter import filedialog, messagebox, ttk
 
+APP_VERSION = "1.0.0"   # 改這裡就會發布新版本
 APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
 CFG_PATH = os.path.join(APP_DIR, "line_punch_config.json")
 
@@ -435,7 +436,7 @@ class App:
         self.last_warn = {}
         self.warn_win = None
         self.miss_count = 0
-        root.title("LINE 自動打卡小幫手")
+        root.title(f"LINE 自動打卡小幫手 v{APP_VERSION}")
         try:
             root.iconbitmap(resource("lineauto.ico"))
         except Exception:

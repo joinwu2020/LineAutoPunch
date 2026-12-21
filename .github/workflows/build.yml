@@ -1,20 +1,24 @@
-name: Build EXE
+name: Build & Release
 
 # 觸發時機：
-# - 推送 v 開頭的標籤（例如 v1.2.0）→ 打包並發布到 Releases
-# - 推送到 main → 只打包，成品放在 Actions 的 Artifacts 可下載
-# - 在 Actions 頁面手動按「Run workflow」
-# - 每週一 09:17（台灣時間）自動檢查 scrcpy 有沒有新版，有就重新打包並發布
+# - 推送到 main → 打包並發布（版本號讀 line_punch.pyw 裡的 APP_VERSION）
+#   同一個版本號重複推送，會更新該版本 Release 的檔案；改了 APP_VERSION 就會建立新的 Release
+# - 在 Actions 頁面手動按「Run workflow」→ 同上
+# - 每週一 09:17（台灣時間）檢查 scrcpy 有沒有新版，有就重新打包並更新 Release
 on:
   push:
     branches: [main]
-    tags: ["v*"]
+    paths-ignore: ["README.md", ".gitignore"]
   workflow_dispatch:
   schedule:
     - cron: "17 1 * * 1"
 
 permissions:
   contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -27,77 +31,94 @@ jobs:
       GH_TOKEN: ${{ github.token }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - name: 讀取版本號與最新 scrcpy
+        id: info
+        run: |
+          $m = Select-String -Path line_punch.pyw -Pattern 'APP_VERSION\s*=\s*"([^"]+)"'
+          $ver = "v" + $m.Matches[0].Groups[1].Value
+          $scrcpy = gh release view --repo Genymobile/scrcpy --json tagName -q .tagName
+          # 排程時：該版本 Release 已經是這版 scrcpy 就跳過
+          $skip = "false"
+          if ("${{ github.event_name }}" -eq "schedule") {
+            $body = gh release view $ver --repo $env:GITHUB_REPOSITORY --json body -q .body 2>$null
+            if ($body -match [regex]::Escape("scrcpy $scrcpy")) { $skip = "true" }
+          }
+          Write-Host "版本 $ver，scrcpy $scrcpy，略過：$skip"
+          "ver=$ver"       | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "scrcpy=$scrcpy" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "skip=$skip"     | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+          exit 0
+
+      - uses: actions/setup-python@v6
+        if: steps.info.outputs.skip != 'true'
         with:
           python-version: "3.12"
 
-      - name: 檢查 scrcpy 是否有新版（只有排程時）
-        id: check
+      - name: 下載 scrcpy ${{ steps.info.outputs.scrcpy }}（win64）
+        if: steps.info.outputs.skip != 'true'
         run: |
-          $new = gh release view --repo Genymobile/scrcpy --json tagName -q .tagName
-          $last = ""
-          try { $last = (gh release view --repo $env:GITHUB_REPOSITORY --json body -q .body 2>$null) } catch {}
-          $skip = "false"
-          if ("${{ github.event_name }}" -eq "schedule" -and $last -match [regex]::Escape("scrcpy $new")) { $skip = "true" }
-          Write-Host "scrcpy 最新 $new，要略過：$skip"
-          "skip=$skip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          exit 0   # 還沒有任何 Release 時查詢會回傳錯誤碼，這裡不算失敗
-
-      - name: 安裝 PyInstaller
-        if: steps.check.outputs.skip != 'true'
-        run: python -m pip install --upgrade pip pyinstaller
-
-      - name: 下載最新版 scrcpy (win64)
-        if: steps.check.outputs.skip != 'true'
-        run: |
-          $tag = gh release view --repo Genymobile/scrcpy --json tagName -q .tagName
-          Write-Host "scrcpy 最新版：$tag"
-          gh release download $tag --repo Genymobile/scrcpy --pattern "scrcpy-win64-*.zip" --dir scrcpy_dl
+          gh release download ${{ steps.info.outputs.scrcpy }} --repo Genymobile/scrcpy --pattern "scrcpy-win64-*.zip" --dir scrcpy_dl
           Expand-Archive -Path (Get-ChildItem scrcpy_dl\*.zip).FullName -DestinationPath scrcpy_dl
           $dir = Get-ChildItem scrcpy_dl -Directory | Select-Object -First 1
-          "SCRCPY_DIR=$($dir.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "SCRCPY_TAG=$tag"             | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "SCRCPY_DIR=$($dir.FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: 打包 EXE
-        if: steps.check.outputs.skip != 'true'
+        if: steps.info.outputs.skip != 'true'
         run: |
+          python -m pip install --upgrade pip pyinstaller
           pyinstaller --onefile --noconsole --clean `
             --name $env:APP_NAME `
             --icon assets/lineauto.ico `
             --add-data "assets;assets" `
             line_punch.pyw
 
-      - name: 組合發布資料夾（EXE + scrcpy）
-        if: steps.check.outputs.skip != 'true'
+      - name: 組合兩種發布包
+        if: steps.info.outputs.skip != 'true'
         run: |
-          $ver = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } elseif ("${{ github.event_name }}" -eq "schedule") { "scrcpy-$env:SCRCPY_TAG" } else { "dev-" + $env:GITHUB_SHA.Substring(0,7) }
-          $out = "release\$env:APP_NAME"
-          New-Item -ItemType Directory -Force -Path $out | Out-Null
-          Copy-Item "$env:SCRCPY_DIR\*" $out -Recurse
-          Copy-Item "dist\$env:APP_NAME.exe" $out
-          Copy-Item README.md $out -ErrorAction SilentlyContinue
-          $zip = "$env:APP_NAME-win64-$ver.zip"
-          Compress-Archive -Path $out -DestinationPath $zip
-          "ZIP=$zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          Get-ChildItem $out | Format-Table Name, Length
+          $ver = "${{ steps.info.outputs.ver }}"
+
+          # EXE 版：EXE + scrcpy
+          $exe = "pkg_exe\$env:APP_NAME"
+          New-Item -ItemType Directory -Force -Path $exe | Out-Null
+          Copy-Item "$env:SCRCPY_DIR\*" $exe -Recurse
+          Copy-Item "dist\$env:APP_NAME.exe" $exe
+          Compress-Archive -Path $exe -DestinationPath "$env:APP_NAME-$ver-win64.zip"
+
+          # 原始碼版：line_punch.pyw + assets + scrcpy（給被「智慧型應用程式控制」擋住的電腦，需先安裝 Python）
+          $src = "pkg_src\$env:APP_NAME"
+          New-Item -ItemType Directory -Force -Path $src | Out-Null
+          Copy-Item "$env:SCRCPY_DIR\*" $src -Recurse
+          Copy-Item line_punch.pyw $src
+          Copy-Item assets $src -Recurse
+          Compress-Archive -Path $src -DestinationPath "$env:APP_NAME-$ver-python.zip"
+
+          Get-ChildItem *.zip | Format-Table Name, Length
 
       - name: 上傳 Artifact
-        if: steps.check.outputs.skip != 'true'
-        uses: actions/upload-artifact@v4
+        if: steps.info.outputs.skip != 'true'
+        uses: actions/upload-artifact@v5
         with:
-          name: ${{ env.APP_NAME }}-win64
-          path: ${{ env.ZIP }}
+          name: ${{ env.APP_NAME }}-${{ steps.info.outputs.ver }}
+          path: "*.zip"
 
-      - name: 發布到 Releases（推送標籤，或排程發現 scrcpy 新版）
-        if: github.ref_type == 'tag' || (github.event_name == 'schedule' && steps.check.outputs.skip != 'true')
+      - name: 發布 Release ${{ steps.info.outputs.ver }}
+        if: steps.info.outputs.skip != 'true'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || format('auto-scrcpy-{0}', env.SCRCPY_TAG) }}
-          name: ${{ github.ref_type == 'tag' && github.ref_name || format('自動更新 scrcpy {0}', env.SCRCPY_TAG) }}
-          files: ${{ env.ZIP }}
+          tag_name: ${{ steps.info.outputs.ver }}
+          name: LINE 自動打卡小幫手 ${{ steps.info.outputs.ver }}
+          target_commitish: ${{ github.sha }}
+          make_latest: true
+          files: "*.zip"
           body: |
-            LINE 自動打卡小幫手
-            內含 scrcpy ${{ env.SCRCPY_TAG }}（win64）。
-            下載 zip、解壓縮，執行 LineAutoPunch.exe 即可。
+            內含 scrcpy ${{ steps.info.outputs.scrcpy }}（win64）。
+
+            **下載哪一個？**
+            | 檔案 | 適用 |
+            |---|---|
+            | `LineAutoPunch-${{ steps.info.outputs.ver }}-win64.zip` | 一般電腦，解壓後執行 `LineAutoPunch.exe` |
+            | `LineAutoPunch-${{ steps.info.outputs.ver }}-python.zip` | EXE 被 Windows「智慧型應用程式控制」擋住時使用。先到 python.org 安裝 Python（勾選 Add to PATH），解壓後雙擊 `line_punch.pyw` |
+
+            第一次執行若出現「Windows 已保護您的電腦」，按「其他資訊」→「仍要執行」。

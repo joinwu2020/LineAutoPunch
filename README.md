@@ -4,11 +4,23 @@ Android 手機插上電腦（USB 偵錯已開）就會在指定時段，自動�
 
 ## 使用方式
 
-1. 到 [Releases](../../releases) 下載最新的 `LineAutoPunch-win64-版本.zip`，解壓縮到任一資料夾。
+1. 到 [Releases](../../releases) 下載最新的 `LineAutoPunch-版本-win64.zip`，解壓縮到任一資料夾。
 2. 手機開啟「USB 偵錯」（教學影片在程式的「教學」分頁）。
 3. 執行 `LineAutoPunch.exe`，插上手機，手機上按「允許 USB 偵錯」。
 4. 在「時間設定」設定上下班打卡時段與要打卡的星期，按「儲存設定」。
 5. 到「其他」分頁按「設為開機自動執行」。
+
+## 被 Windows 擋住怎麼辦
+
+**出現「Windows 已保護您的電腦」（SmartScreen）**：按「其他資訊」→「仍要執行」即可。
+
+**被「智慧型應用程式控制」擋住，無法執行**：這是 Windows 11 的功能，會封鎖沒有數位簽章的 EXE，本工具的 EXE 目前沒有簽章。請改用原始碼版：
+
+1. 到 [python.org](https://www.python.org/downloads/) 安裝 Python，安裝時勾選「Add python.exe to PATH」。
+2. 下載 `LineAutoPunch-版本-python.zip`，解壓縮。
+3. 雙擊 `line_punch.pyw` 執行，功能和 EXE 版完全相同。
+
+不建議為了這個工具關閉「智慧型應用程式控制」：關閉後除非重灌 Windows，否則無法再開啟。
 
 ## 功能
 
@@ -31,8 +43,8 @@ Android 手機插上電腦（USB 偵錯已開）就會在指定時段，自動�
 
 - 主程式：`line_punch.pyw`（Python 3.9+，只用標準函式庫）
 - 圖示：`assets/`
-- 推送 `v` 開頭的標籤（例如 `git tag v1.0.0 && git push --tags`），GitHub Actions 會自動打包 EXE、附上最新 scrcpy，並發布到 Releases。
-- 推送到 `main` 只會打包，成品在該次 Actions 執行的 Artifacts 下載。
-- 每週一自動檢查 scrcpy 有沒有新版，有的話會自動重新打包，並以 `auto-scrcpy-版本` 發布。
+- 推送到 `main`，GitHub Actions 就會自動打包 EXE 版與原始碼版、附上最新 scrcpy，並發布到 Releases。
+- 版本號在 `line_punch.pyw` 的 `APP_VERSION`。沒改版本號時會更新同一個 Release 的檔案；改了就建立新的 Release。
+- 每週一自動檢查 scrcpy 有沒有新版，有的話自動重新打包並更新 Release。
 
 scrcpy 採 Apache License 2.0，版權屬 Genymobile 與 Romain Vimont。
