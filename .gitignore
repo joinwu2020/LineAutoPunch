@@ -1,0 +1,10 @@
+build/
+dist/
+*.spec
+__pycache__/
+line_punch_config.json
+TYL_Auto.txt
+最後一次失敗畫面.png
+scrcpy_dl/
+release/
+*.zip

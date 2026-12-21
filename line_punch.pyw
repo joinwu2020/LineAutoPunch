@@ -1,0 +1,961 @@
+# -*- coding: utf-8 -*-
+"""
+LINE 自動打卡小幫手
+- 手機插上電腦（USB 偵錯已開）→ 到「最早打卡時間」自動上班打卡
+- 到「下班提醒時間」跳出大按鈕，按下才下班打卡
+- 每次打卡都會記錄到 TYL_Auto.txt
+- 手機接上時自動開 scrcpy，讓手機保持清醒、不上鎖
+需要：Python 3.9+、scrcpy 資料夾裡的 adb.exe（不需另外安裝套件）
+"""
+import json
+import os
+import random
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import webbrowser
+import http.server
+import socketserver
+import tkinter as tk
+import xml.etree.ElementTree as ET
+from datetime import datetime
+from tkinter import filedialog, messagebox, ttk
+
+APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
+CFG_PATH = os.path.join(APP_DIR, "line_punch_config.json")
+
+
+def resource(name):
+    """圖示等內建資源：打包成 EXE 時在暫存資料夾，原始碼執行時在 assets 資料夾"""
+    base = getattr(sys, "_MEIPASS", None)
+    if base:
+        return os.path.join(base, "assets", name)
+    return os.path.join(APP_DIR, "assets", name)
+LOG_PATH = os.path.join(APP_DIR, "TYL_Auto.txt")
+TUTORIALS = [
+    ("1. 開啟 USB 偵錯模式", "https://youtube.com/shorts/2BfAcYcaObI", (385, 838),
+     "第一次使用前要做一次：讓電腦可以操作手機"),
+    ("2. 連接手機、設定打卡時間", "https://youtu.be/JpLpDqaMv2c", (1027, 818),
+     "插上手機、確認連線，設定上下班打卡時段"),
+]
+NO_WIN = 0x08000000 if os.name == "nt" else 0
+
+DEFAULT_CFG = {
+    "adb_path": "",
+    "account_id": "@tylin-hrm",              # 公司 LINE 官方帳號 ID，例如 @abc1234（有填就會直接開啟該帳號）
+    "in_from": "07:30",            # 上班自動打卡區間
+    "in_to": "08:00",
+    "out_from": "17:05",           # 下班自動打卡區間
+    "out_to": "17:30",
+    "auto_scrcpy": True,
+    "scrcpy_height": "720",        # scrcpy 視窗高度（像素）           # 手機接上時自動開 scrcpy（讓手機保持清醒不上鎖）
+    "days": [True, True, True, True, True, False, False],   # 週一～週日
+    "steps": "開啟\n等待 2\n選單 1 1\n等待 5\n考勤打卡\n等待 15\n確定打卡\n等待 3\n確認 打卡成功",
+    "state": {"in": "", "out": "", "in_target": "", "out_target": ""},
+}
+
+
+# ---------------- 設定檔 ----------------
+def load_cfg():
+    cfg = json.loads(json.dumps(DEFAULT_CFG))
+    if os.path.exists(CFG_PATH):
+        try:
+            with open(CFG_PATH, encoding="utf-8") as f:
+                saved = json.load(f)
+            cfg.update(saved)
+            if "steps" not in saved and saved.get("steps_in"):
+                cfg["steps"] = saved["steps_in"]       # 舊版設定：沿用上班步驟
+            cfg["state"] = {**DEFAULT_CFG["state"], **saved.get("state", {})}
+        except Exception:
+            pass
+    cfg.pop("steps_in", None)
+    cfg.pop("steps_out", None)
+    if not cfg.get("account_id"):
+        cfg["account_id"] = DEFAULT_CFG["account_id"]
+    if not cfg["adb_path"]:
+        guess = os.path.join(APP_DIR, "adb.exe")
+        if os.path.exists(guess):
+            cfg["adb_path"] = guess
+    return cfg
+
+
+def save_cfg(cfg):
+    with open(CFG_PATH, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+
+
+# ---------------- 教學影片播放（本機小網頁）----------------
+PLAYER_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>{title}</title>
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<style>html,body{{margin:0;height:100%;background:#000;overflow:hidden}}
+iframe{{border:0;width:100%;height:100%}}</style></head><body>
+<iframe src="https://www.youtube.com/embed/{vid}?autoplay=1&rel=0&playsinline=1"
+ allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"
+ referrerpolicy="strict-origin-when-cross-origin" allowfullscreen></iframe>
+</body></html>"""
+
+_player_port = None
+
+
+def player_port():
+    """啟動只聽 127.0.0.1 的小網頁伺服器，回傳埠號（只啟動一次）"""
+    global _player_port
+    if _player_port:
+        return _player_port
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            vid = re.sub(r"[^\w-]", "", q.get("v", [""])[0])[:11]
+            title = q.get("t", ["教學影片"])[0].replace("<", "").replace(">", "")
+            body = PLAYER_HTML.format(vid=vid, title=title).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv = socketserver.TCPServer(("127.0.0.1", 0), H)
+    _player_port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return _player_port
+
+
+# ---------------- ADB 操作 ----------------
+class Stopped(Exception):
+    """使用者按了停止"""
+
+
+class RetryNeeded(Exception):
+    """還沒按「確定打卡」前出錯，可以從頭重跑"""
+
+
+RETRY_WORDS = ("逾時", "請先確認是否可取用位置")
+
+
+class Phone:
+    def __init__(self, adb_path, log, stop=None):
+        self.adb = adb_path
+        self.log = log
+        self.stop = stop or threading.Event()
+
+    def sleep(self, sec):
+        if self.stop.wait(sec):
+            raise Stopped("已手動停止")
+
+    def run(self, *args, binary=False, timeout=20):
+        r = subprocess.run([self.adb, *args], capture_output=True,
+                           timeout=timeout, creationflags=NO_WIN)
+        return r.stdout if binary else r.stdout.decode("utf-8", "ignore")
+
+    def connected(self):
+        """True=已連接 False=沒連接 None=adb 本身卡住/出錯"""
+        if not self.adb or not os.path.exists(self.adb):
+            return False
+        try:
+            out = self.run("devices", timeout=6)
+        except Exception:
+            return None
+        return bool(re.search(r"\tdevice\b", out))
+
+    def restart_server(self):
+        for args in (("kill-server",), ("start-server",)):
+            try:
+                self.run(*args, timeout=15)
+            except Exception:
+                pass
+
+    def screen_size(self):
+        out = self.run("shell", "wm", "size")
+        sizes = re.findall(r"(\d+)x(\d+)", out)
+        w, h = sizes[-1] if sizes else (1080, 2400)
+        return int(w), int(h)
+
+    def wake(self):
+        self.run("shell", "input", "keyevent", "KEYCODE_WAKEUP")
+        self.sleep(0.8)
+        w, h = self.screen_size()
+        # 往上滑解除鎖定畫面（有設密碼的手機無法自動解鎖）
+        self.run("shell", "input", "swipe", str(w // 2), str(int(h * 0.8)),
+                 str(w // 2), str(int(h * 0.3)), "300")
+        self.sleep(0.8)
+
+    def locked(self):
+        out = self.run("shell", "dumpsys", "window")
+        return bool(re.search(r"(mDreamingLockscreen|isKeyguardShowing|mShowingLockscreen|KeyguardShowing)=true", out))
+
+    def open_line(self, account_id):
+        """用 LINE ID 直接打開官方帳號的聊天室（不管手機目前在哪個畫面）"""
+        if not account_id:
+            return
+        acc = account_id.strip()
+        acc = acc if acc.startswith("@") else "@" + acc
+        # 先回主畫面，避免停在 LIFF 表單等頁面上
+        self.run("shell", "input", "keyevent", "KEYCODE_HOME")
+        self.sleep(1)
+        self.log(f"  用 LINE ID {acc} 打開聊天室")
+        self.run("shell", "am", "start", "-a", "android.intent.action.VIEW",
+                 "-d", f"https://line.me/R/oaMessage/{acc}/")
+        self.sleep(4)
+
+    def find_text(self, text):
+        self.run("shell", "uiautomator", "dump", "/sdcard/ui.xml")
+        xml = self.run("exec-out", "cat", "/sdcard/ui.xml")
+        try:
+            root = ET.fromstring(xml[xml.find("<"):])
+        except Exception:
+            return None
+        exact, partial = None, None   # 取畫面最下面（最新）的那一個
+        for n in root.iter("node"):
+            label = (n.get("text") or "") + "|" + (n.get("content-desc") or "")
+            if text not in label:
+                continue
+            m = re.findall(r"\d+", n.get("bounds", ""))
+            if len(m) != 4:
+                continue
+            x1, y1, x2, y2 = map(int, m)
+            pt = ((x1 + x2) // 2, (y1 + y2) // 2)
+            if text in ((n.get("text") or ""), (n.get("content-desc") or "")):
+                if not exact or pt[1] > exact[1]:
+                    exact = pt
+            else:
+                if not partial or pt[1] > partial[1]:
+                    partial = pt
+        return exact or partial
+
+    def find_bounds(self, res_id):
+        self.run("shell", "uiautomator", "dump", "/sdcard/ui.xml")
+        xml = self.run("exec-out", "cat", "/sdcard/ui.xml")
+        try:
+            root = ET.fromstring(xml[xml.find("<"):])
+        except Exception:
+            return None
+        for n in root.iter("node"):
+            if (n.get("resource-id") or "").endswith(res_id):
+                m = re.findall(r"\d+", n.get("bounds", ""))
+                if len(m) == 4:
+                    return tuple(map(int, m))
+        return None
+
+    def keyboard_shown(self):
+        out = self.run("shell", "dumpsys", "input_method")
+        return "mInputShown=true" in out
+
+    def bottom_left_button(self):
+        """鍵盤模式時，左下角切換回功能選單的 ☰ 按鈕"""
+        self.run("shell", "uiautomator", "dump", "/sdcard/ui.xml")
+        xml = self.run("exec-out", "cat", "/sdcard/ui.xml")
+        try:
+            root = ET.fromstring(xml[xml.find("<"):])
+        except Exception:
+            return None
+        w, h = self.screen_size()
+        best = None
+        for n in root.iter("node"):
+            if n.get("clickable") != "true":
+                continue
+            m = re.findall(r"\d+", n.get("bounds", ""))
+            if len(m) != 4:
+                continue
+            x1, y1, x2, y2 = map(int, m)
+            if y1 < h * 0.85 or x2 - x1 > w * 0.3:
+                continue
+            if not best or x1 < best[0]:
+                best = (x1, y1, x2, y2)
+        if best:
+            return ((best[0] + best[2]) // 2, (best[1] + best[3]) // 2)
+        return None
+
+    def has_text(self, *words):
+        """畫面上是否有某一則文字同時包含所有 words"""
+        self.run("shell", "uiautomator", "dump", "/sdcard/ui.xml")
+        xml = self.run("exec-out", "cat", "/sdcard/ui.xml")
+        try:
+            root = ET.fromstring(xml[xml.find("<"):])
+        except Exception:
+            return False
+        for n in root.iter("node"):
+            label = (n.get("text") or "") + (n.get("content-desc") or "")
+            if all(w in label for w in words):
+                return True
+        return False
+
+    def tap(self, x, y):
+        self.run("shell", "input", "tap", str(x), str(y))
+
+    def screenshot(self, path):
+        data = self.run("exec-out", "screencap", "-p", binary=True)
+        with open(path, "wb") as f:
+            f.write(data)
+
+    def send_text(self, account_id, text):
+        """用 LINE ID 打開聊天室，輸入框自動帶入文字，再按傳送"""
+        acc = account_id.strip()
+        if not acc:
+            raise RuntimeError("要先在「打卡步驟」填公司 LINE ID")
+        acc = acc if acc.startswith("@") else "@" + acc
+        self.run("shell", "input", "keyevent", "KEYCODE_HOME")
+        self.sleep(1)
+        url = f"https://line.me/R/oaMessage/{acc}/?" + urllib.parse.quote(text)
+        self.log(f"  用 {acc} 打開聊天室並輸入「{text}」")
+        self.run("shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", url)
+        box = None
+        for _ in range(10):
+            self.sleep(1)
+            box = self.find_bounds("chat_ui_send_button_image")
+            if box:
+                break
+        if not box:
+            raise RuntimeError("聊天室沒打開，或找不到傳送按鈕")
+        self.sleep(1)
+        box = self.find_bounds("chat_ui_send_button_image") or box
+        self.log("  按傳送")
+        self.tap((box[0] + box[2]) // 2, (box[1] + box[3]) // 2)
+        self.sleep(1)
+        self.run("shell", "input", "keyevent", "KEYCODE_BACK")   # 收起鍵盤
+
+    def run_steps(self, steps_text, account_id=""):
+        self.committed = False     # 按下「確定打卡」之後就不再重跑，避免重複打卡
+        """步驟格式（一行一個）：
+           按鈕上的文字      → 找到該文字就點
+           等待 2            → 等 2 秒
+           座標 50 90        → 點螢幕 寬50% 高90% 的位置（圖片按鈕用）
+        """
+        w, h = self.screen_size()
+        for raw in steps_text.splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            if line == "開啟":
+                acc = account_id.strip()
+                if not acc:
+                    raise RuntimeError("要先在「打卡步驟」填公司 LINE ID")
+                acc = acc if acc.startswith("@") else "@" + acc
+                self.log(f"  用 LINE ID {acc} 打開聊天室")
+                self.run("shell", "am", "start", "-a", "android.intent.action.VIEW",
+                         "-d", f"https://line.me/R/oaMessage/{acc}/")
+                self.sleep(3)
+            elif line.startswith("傳送"):
+                self.send_text(account_id, line[2:].strip())
+                self.sleep(1.5)
+            elif line == "主畫面":
+                self.log("  回主畫面")
+                self.run("shell", "input", "keyevent", "KEYCODE_HOME")
+                self.sleep(0.5)
+                self.run("shell", "input", "keyevent", "KEYCODE_HOME")
+                self.sleep(1)
+            elif line.startswith("等到"):
+                want = line[2:].strip()
+                self.log(f"  等畫面出現「{want}」")
+                for _ in range(15):
+                    if self.has_text(want):
+                        break
+                    self.sleep(1)
+                else:
+                    raise RetryNeeded(f"等不到「{want}」，聊天室可能沒打開")
+            elif line.startswith("等待"):
+                sec = float(re.findall(r"[\d.]+", line)[0])
+                self.log(f"  等待 {sec} 秒")
+                self.sleep(sec)
+            elif line.startswith("確認"):
+                want = line[2:].strip()
+                today = datetime.now().strftime("%Y/%m/%d")
+                self.log(f"  確認畫面出現「{want}」（{today}）")
+                ok = False
+                for _ in range(20):
+                    if self.has_text(want, today):
+                        ok = True
+                        break
+                    self.sleep(1)
+                if not ok:
+                    raise RuntimeError(f"沒看到今天的「{want}」訊息，請在手機上確認")
+            elif line.startswith("選單"):
+                # 選單 列 欄：點官方帳號圖片選單（3 欄 x 2 列）的某一格
+                r, c = map(int, re.findall(r"\d+", line)[:2])
+                box = self.find_bounds("oa_richmenu_imageview")
+                if not box:
+                    self.log("  選單收起來了，先打開")
+                    if self.keyboard_shown():
+                        self.run("shell", "input", "keyevent", "KEYCODE_BACK")
+                        self.sleep(1)
+                    pt = self.find_text("功能選單")
+                    if not pt:
+                        pt = self.bottom_left_button()
+                    if pt:
+                        self.tap(*pt)
+                        self.sleep(1.5)
+                    box = self.find_bounds("oa_richmenu_imageview")
+                if not box:
+                    raise RetryNeeded("找不到下方的打卡選單")
+                x1, y1, x2, y2 = box
+                x = x1 + (x2 - x1) * (2 * c - 1) // 6
+                y = y1 + (y2 - y1) * (2 * r - 1) // 4
+                self.log(f"  點選單第 {r} 列第 {c} 格")
+                self.tap(x, y)
+                self.sleep(1.5)
+            elif line.startswith("座標"):
+                px, py = map(float, re.findall(r"[\d.]+", line)[:2])
+                self.log(f"  點座標 {px}% {py}%")
+                self.tap(int(w * px / 100), int(h * py / 100))
+                self.sleep(1.5)
+            else:
+                pt = None
+                for _ in range(15):
+                    pt = self.find_text(line)
+                    if pt:
+                        break
+                    if any(self.has_text(w) for w in RETRY_WORDS):
+                        raise RetryNeeded("定位逾時")
+                    self.sleep(1)
+                if not pt:
+                    raise RetryNeeded(f"畫面上找不到「{line}」")
+                self.log(f"  點「{line}」")
+                self.tap(*pt)
+                if "確定" in line:
+                    self.committed = True
+                self.sleep(1.5)
+
+
+# ---------------- 介面 ----------------
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.cfg = load_cfg()
+        self.busy = False
+        self.was_connected = False
+        self.scrcpy_proc = None
+        self.checking = False
+        self.stop_evt = threading.Event()
+        self.last_warn = {}
+        self.warn_win = None
+        self.miss_count = 0
+        root.title("LINE 自動打卡小幫手")
+        try:
+            root.iconbitmap(resource("lineauto.ico"))
+        except Exception:
+            pass
+        root.geometry("620x720")
+        big = ("Microsoft JhengHei UI", 13)
+        root.option_add("*Font", big)
+
+        # 狀態列
+        self.status = tk.Label(root, text="", font=("Microsoft JhengHei UI", 16, "bold"),
+                               pady=8)
+        self.status.pack(fill="x")
+        self.today = tk.Label(root, text="", font=("Microsoft JhengHei UI", 14))
+        self.today.pack(fill="x")
+
+        # 按鈕
+        bf = tk.Frame(root)
+        bf.pack(pady=8)
+        tk.Button(bf, text="▶ 現在打卡", width=12, bg="#d8f0d8",
+                  command=self.punch_now).pack(side="left", padx=6)
+        tk.Button(bf, text="■ 停止打卡", width=12, bg="#f8d0d0",
+                  command=self.stop_punch).pack(side="left", padx=6)
+        tk.Button(bf, text="打開打卡紀錄", width=12,
+                  command=self.open_records).pack(side="left", padx=6)
+
+        # 設定
+        nb = ttk.Notebook(root)
+        nb.pack(fill="both", expand=True, padx=10, pady=6)
+        t1 = tk.Frame(nb)
+        nb.add(t1, text=" 時間設定 ")
+        self.vars = {}
+        self.plan_labels = {}
+        rows = [("上班打卡時間", "in_from", "in_to"),
+                ("下班打卡時間", "out_from", "out_to")]
+        for r, (label, k1, k2) in enumerate(rows):
+            tk.Label(t1, text=label).grid(row=r, column=0, sticky="w", padx=10, pady=10)
+            for c, k in ((1, k1), (3, k2)):
+                v = tk.StringVar(value=self.cfg[k])
+                tk.Entry(t1, textvariable=v, width=7, justify="center").grid(row=r, column=c)
+                self.vars[k] = v
+            tk.Label(t1, text="～").grid(row=r, column=2)
+            lab = tk.Label(t1, text="", fg="#1a5fb4", font=("Microsoft JhengHei UI", 13, "bold"))
+            lab.grid(row=r, column=4, sticky="w", padx=(16, 0))
+            self.plan_labels[k1[:-5] if k1.endswith("_from") else k1] = lab
+        tk.Label(t1, text="　每天會在區間內隨機挑一分鐘自動打卡（手機要插著）",
+                 fg="gray", font=("Microsoft JhengHei UI", 11)).grid(
+            row=2, column=0, columnspan=4, sticky="w", padx=10)
+
+        tk.Label(t1, text="哪幾天要自動打卡").grid(row=3, column=0, sticky="w", padx=10, pady=(18, 4))
+        df = tk.Frame(t1)
+        df.grid(row=4, column=0, columnspan=4, sticky="w", padx=10)
+        self.day_vars = []
+        for d, name in enumerate("一二三四五六日"):
+            v = tk.BooleanVar(value=self.cfg["days"][d])
+            tk.Checkbutton(df, text=name, variable=v).pack(side="left", padx=4)
+            self.day_vars.append(v)
+        tk.Label(t1, text="　週末要加班時，把六、日勾起來再按「儲存設定」",
+                 fg="gray", font=("Microsoft JhengHei UI", 11)).grid(
+            row=5, column=0, columnspan=4, sticky="w", padx=10)
+
+        t2 = tk.Frame(nb)
+        nb.add(t2, text=" 打卡步驟 ")
+        tk.Label(t2, text="公司 LINE 帳號 ID（預設 @tylin-hrm）").pack(anchor="w", padx=8, pady=(8, 0))
+        self.vars["account_id"] = tk.StringVar(value=self.cfg["account_id"])
+        tk.Entry(t2, textvariable=self.vars["account_id"]).pack(fill="x", padx=8)
+        tk.Label(t2, text="打卡步驟（上下班共用，一行一個）", fg="gray").pack(anchor="w", padx=8, pady=(8, 0))
+        tk.Label(t2, text="開啟 / 選單 1 1 / 按鈕文字 / 等待 2 / 等到 文字 / 確認 文字 / 座標 50 90",
+                 fg="gray", font=("Microsoft JhengHei UI", 10)).pack(anchor="w", padx=8)
+        self.steps = tk.Text(t2, height=10)
+        self.steps.insert("1.0", self.cfg["steps"])
+        self.steps.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+
+        t4 = tk.Frame(nb)
+        nb.add(t4, text=" 教學 ")
+        tk.Label(t4, text="第一次使用請依序看這兩部影片", font=("Microsoft JhengHei UI", 14, "bold")).pack(
+            anchor="w", padx=12, pady=(12, 4))
+        for title, url, size, desc in TUTORIALS:
+            box = tk.LabelFrame(t4, text=" " + title + " ", font=("Microsoft JhengHei UI", 13, "bold"),
+                                padx=10, pady=8)
+            box.pack(fill="x", padx=12, pady=8)
+            tk.Label(box, text=desc, fg="gray").pack(anchor="w")
+            bf2 = tk.Frame(box)
+            bf2.pack(anchor="w", pady=(6, 0))
+            tk.Button(bf2, text="▶ 播放影片（YouTube）", width=20, bg="#ffe0e0",
+                      command=lambda u=url, z=size, t=title: self.play_yt(u, z, t)).pack(side="left")
+
+        t3 = tk.Frame(nb)
+        nb.add(t3, text=" 其他 ")
+        tk.Label(t3, text="adb.exe 位置（在 scrcpy 資料夾裡）").pack(anchor="w", padx=8, pady=(8, 0))
+        self.vars["adb_path"] = tk.StringVar(value=self.cfg["adb_path"])
+        f = tk.Frame(t3)
+        f.pack(fill="x", padx=8)
+        tk.Entry(f, textvariable=self.vars["adb_path"]).pack(side="left", fill="x", expand=True)
+        tk.Button(f, text="選擇", command=self.pick_adb).pack(side="left", padx=4)
+        self.auto_scrcpy = tk.BooleanVar(value=self.cfg.get("auto_scrcpy", True))
+        tk.Checkbutton(t3, text="手機接上時自動開 scrcpy 投影（建議勾選，手機才不會鎖住）",
+                       variable=self.auto_scrcpy).pack(anchor="w", padx=8, pady=(12, 0))
+        hf = tk.Frame(t3)
+        hf.pack(anchor="w", padx=8, pady=(6, 0))
+        tk.Label(hf, text="scrcpy 視窗高度").pack(side="left")
+        self.vars["scrcpy_height"] = tk.StringVar(value=str(self.cfg.get("scrcpy_height", "720")))
+        tk.Entry(hf, textvariable=self.vars["scrcpy_height"], width=6, justify="center").pack(side="left", padx=6)
+        tk.Label(hf, text="像素（1080P 螢幕建議 720，重開 scrcpy 才生效）", fg="gray").pack(side="left")
+        tk.Button(t3, text="手動開啟 scrcpy", command=self.start_scrcpy).pack(anchor="w", padx=8, pady=(6, 0))
+        tk.Button(t3, text="設為開機自動執行", command=self.autostart).pack(anchor="w", padx=8, pady=12)
+
+        tk.Button(root, text="儲存設定", bg="#cfe3ff", command=self.save).pack(pady=4)
+
+        # 紀錄
+        lf = tk.Frame(root)
+        lf.pack(fill="x", padx=10)
+        tk.Label(lf, text="執行紀錄", fg="gray").pack(side="left")
+        tk.Button(lf, text="清除紀錄", command=self.clear_log).pack(side="right")
+        self.logbox = tk.Text(root, height=8, state="disabled", bg="#f6f6f6",
+                              font=("Microsoft JhengHei UI", 11))
+        self.logbox.pack(fill="both", padx=10, pady=(2, 10))
+
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.log("程式啟動，重新啟動 adb…")
+        def first():
+            Phone(self.cfg["adb_path"], self.log).restart_server()
+            self.root.after(0, self.tick)
+        threading.Thread(target=first, daemon=True).start()
+
+    # ----- 小工具 -----
+    def log(self, msg):
+        def _w():
+            self.logbox.config(state="normal")
+            self.logbox.insert("end", f"{datetime.now():%H:%M:%S} {msg}\n")
+            self.logbox.see("end")
+            self.logbox.config(state="disabled")
+        self.root.after(0, _w)
+
+    def play_yt(self, url, size=(960, 560), title="教學影片"):
+        """用 Edge 的 App 模式開成無網址列的小視窗播放（不增加 EXE 大小）"""
+        m = re.search(r"(?:shorts/|youtu\.be/|v=)([\w-]{11})", url)
+        vid = m.group(1) if m else ""
+        shorts = "shorts/" in url
+        # 本機小網頁包住 YouTube 播放器：只有影片，沒有留言、推薦和其他按鈕
+        page = f"http://localhost:{player_port()}/?v={vid}&t=" + urllib.parse.quote(title)
+        # 影片大小照 YouTube 嵌入碼，再加上視窗標題列和邊框
+        w, h = size[0] + 16, size[1] + 40
+        sh = self.root.winfo_screenheight() - 80
+        if h > sh:                                   # 螢幕比較矮時等比例縮小
+            w, h = int(w * sh / h), sh
+        x = self.root.winfo_rootx() + self.root.winfo_width() + 10
+        y = max(0, self.root.winfo_rooty() - 30)
+        edges = [os.path.expandvars(r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe"),
+                 os.path.expandvars(r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe")]
+        for e in edges:
+            if os.path.exists(e):
+                try:
+                    subprocess.Popen([e, f"--app={page}", f"--window-size={w},{h}",
+                                      f"--window-position={x},{y}"])
+                    return
+                except Exception:
+                    break
+        webbrowser.open(url)
+
+    def pick_adb(self):
+        p = filedialog.askopenfilename(filetypes=[("adb", "adb.exe")])
+        if p:
+            self.vars["adb_path"].set(p)
+
+    def write_log(self, line):
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+
+    def open_records(self):
+        if not os.path.exists(LOG_PATH):
+            open(LOG_PATH, "a", encoding="utf-8").close()
+        os.startfile(LOG_PATH)
+
+    def save(self):
+        for k in ("in_from", "in_to", "out_from", "out_to"):
+            if not re.fullmatch(r"\d{2}:\d{2}", self.vars[k].get().strip()):
+                messagebox.showerror("格式錯誤", f"時間要寫成 07:30 這種格式")
+                return
+        if not self.vars["scrcpy_height"].get().strip().isdigit():
+            self.vars["scrcpy_height"].set("720")
+        for k, v in self.vars.items():
+            self.cfg[k] = v.get().strip()
+        self.cfg["days"] = [v.get() for v in self.day_vars]
+        self.cfg["auto_scrcpy"] = self.auto_scrcpy.get()
+        self.cfg["steps"] = self.steps.get("1.0", "end").strip()
+        save_cfg(self.cfg)
+        self.log("設定已儲存")
+
+    def autostart(self):
+        startup = os.path.join(os.environ["APPDATA"],
+                               r"Microsoft\Windows\Start Menu\Programs\Startup")
+        if getattr(sys, "frozen", False):      # 打包成 EXE
+            cmd = f'start "" "{sys.executable}"'
+        else:
+            pyw = sys.executable.replace("python.exe", "pythonw.exe")
+            cmd = f'start "" "{pyw}" "{os.path.abspath(sys.argv[0])}"'
+        bat = os.path.join(startup, "LINE打卡小幫手.bat")
+        with open(bat, "w", encoding="mbcs") as f:
+            f.write(f'@echo off\ncd /d "{APP_DIR}"\n{cmd}\n')
+        messagebox.showinfo("完成", "以後開機會自動執行打卡小幫手")
+
+    # ----- 主迴圈：每 10 秒檢查一次 -----
+    def tick(self):
+        if not self.checking:
+            self.checking = True
+            threading.Thread(target=self.check_bg, daemon=True).start()
+        self.root.after(10000, self.tick)
+
+    def check_bg(self):
+        """在背景檢查手機，adb 卡住也不會讓視窗當掉"""
+        phone = Phone(self.cfg["adb_path"], self.log)
+        try:
+            conn = phone.connected()
+            if conn is None or (not conn and not self.busy and self.miss_count >= 6):
+                # adb 卡住，或連續 1 分鐘偵測不到 → 重啟 adb 服務再試一次
+                if not self.scrcpy_alive():
+                    self.log("adb 沒反應，重新啟動 adb…")
+                    phone.restart_server()
+                    conn = phone.connected()
+                self.miss_count = 0
+            self.miss_count = 0 if conn else self.miss_count + 1
+        except Exception:
+            conn = False
+        def done():
+            try:
+                self.check(bool(conn))
+            except Exception as e:
+                self.log(f"錯誤：{e}")
+            finally:
+                self.checking = False
+        self.stop_evt = threading.Event()
+        self.last_warn = {}
+        self.warn_win = None
+        self.root.after(0, done)
+
+    def scrcpy_alive(self):
+        return bool(self.scrcpy_proc and self.scrcpy_proc.poll() is None)
+
+    def check(self, conn):
+        now = datetime.now()
+        today = now.strftime("%Y-%m-%d")
+        hm = now.strftime("%H:%M")
+        st = self.cfg["state"]
+        self.status.config(text="📱 手機已連接" if conn else "手機未連接",
+                           fg="#1a7f1a" if conn else "#999")
+        self.today.config(text=f"今天　上班：{st['in'][11:] if st['in'][:10] == today else '—'}"
+                               f"　　下班：{st['out'][11:] if st['out'][:10] == today else '—'}")
+
+        workday = self.cfg["days"][now.weekday()]
+        done_in = st["in"][:10] == today
+        done_out = st["out"][:10] == today
+
+        # 每天在區間內隨機挑時間
+        for kind, k1, k2 in (("in", "in_from", "in_to"), ("out", "out_from", "out_to")):
+            key = kind + "_target"
+            if st.get(key, "")[:10] != today:
+                st[key] = f"{today} {self.rand_time(self.cfg[k1], self.cfg[k2])}"
+                save_cfg(self.cfg)
+                if workday:
+                    self.log(f"今天{'上' if kind == 'in' else '下'}班預計 {st[key][11:]} 自動打卡")
+
+        # 下班時段內拔掉手機但沒打下班卡 → 警告
+        if self.was_connected and not conn and workday and done_in and not done_out \
+                and hm >= self.cfg["out_from"]:
+            self.alert("⚠ 還沒打下班卡！", "手機已拔掉，請直接在手機上打下班卡")
+        for kind in ("in", "out"):
+            done = done_in if kind == "in" else done_out
+            t = st.get(kind + "_target", "")[11:]
+            if not workday:
+                txt = "今天不打卡"
+            elif done:
+                txt = f"✔ 已打卡 {st[kind][11:]}"
+            else:
+                txt = f"今天預定 {t}"
+            self.plan_labels[kind].config(text=txt)
+
+        # 打卡時段內手機沒接上 → 每 5 分鐘跳一次置頂提醒＋提示音，直到接上或時段結束
+        if workday and not conn:
+            for kind, done, k_from, k_to in (("in", done_in, "in_from", "in_to"),
+                                             ("out", done_out, "out_from", "out_to")):
+                if done or not (self.cfg[k_from] <= hm < self.cfg[k_to]):
+                    continue
+                last = self.last_warn.get(kind)
+                if last and (now - last).total_seconds() < 300:
+                    continue
+                self.last_warn[kind] = now
+                name = "上班" if kind == "in" else "下班"
+                self.log(f"⚠ {name}打卡時段，手機沒有連接")
+                self.warn(kind, f"⚠ 該打{name}卡了！",
+                          f"手機沒有接上電腦，沒辦法自動打卡\n"
+                          f"請現在接上手機（{self.cfg[k_to]} 前）\n或直接用手機打{name}卡")
+        if conn and self.warn_win:
+            try:
+                self.warn_win.destroy()
+            except Exception:
+                pass
+            self.warn_win = None
+
+        if conn and not self.was_connected:
+            self.start_scrcpy()
+        self.was_connected = conn
+
+        if not conn or not workday or self.busy:
+            return
+
+        if not done_in:
+            if st["in_target"][11:] <= hm < self.cfg["in_to"]:
+                self.punch("in")
+            elif self.cfg["in_to"] <= hm < self.cfg["out_from"] \
+                    and st.get("late_ask", "") != today:
+                st["late_ask"] = today
+                save_cfg(self.cfg)
+                self.log("已超過上班打卡時間，沒有自動打卡（需要的話按「現在打卡」）")
+        elif not done_out and hm >= st["out_target"][11:]:
+            self.punch("out")
+
+    def start_scrcpy(self):
+        if not self.cfg.get("auto_scrcpy", True):
+            return
+        if self.scrcpy_proc and self.scrcpy_proc.poll() is None:
+            return
+        if self.scrcpy_running():
+            self.log("scrcpy 已經在執行，不重複開啟")
+            return
+        exe = os.path.join(os.path.dirname(self.cfg["adb_path"] or APP_DIR + os.sep), "scrcpy.exe")
+        if not os.path.exists(exe):
+            self.log("找不到 scrcpy.exe（要放在 adb.exe 同一個資料夾）")
+            return
+        try:
+            env = dict(os.environ)
+            icon = resource("line.png")
+            if os.path.exists(icon):
+                env["SCRCPY_ICON_PATH"] = icon          # scrcpy 視窗改用 LINE 圖示
+            self.scrcpy_proc = subprocess.Popen(
+                [exe, "--turn-screen-off", "--stay-awake", "--window-title", "LINE",
+                 "--window-height", str(self.cfg.get("scrcpy_height") or 720),
+                 "--power-off-on-close"],
+                cwd=os.path.dirname(exe), env=env, creationflags=NO_WIN)
+            self.log("已自動開啟 scrcpy（手機會保持清醒）")
+        except Exception as e:
+            self.log(f"開啟 scrcpy 失敗：{e}")
+
+    @staticmethod
+    def scrcpy_running():
+        try:
+            out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq scrcpy.exe"],
+                                 capture_output=True, creationflags=NO_WIN).stdout
+            return b"scrcpy.exe" in out
+        except Exception:
+            return False
+
+    def on_close(self):
+        try:
+            if self.scrcpy_proc and self.scrcpy_proc.poll() is None:
+                self.scrcpy_proc.terminate()
+            else:
+                subprocess.run(["taskkill", "/IM", "scrcpy.exe", "/F"],
+                               capture_output=True, creationflags=NO_WIN)
+        except Exception:
+            pass
+        try:
+            subprocess.run([self.cfg["adb_path"], "kill-server"], capture_output=True,
+                           timeout=10, creationflags=NO_WIN)
+        except Exception:
+            pass
+        self.root.destroy()
+
+    @staticmethod
+    def rand_time(a, b):
+        h1, m1 = map(int, a.split(":"))
+        h2, m2 = map(int, b.split(":"))
+        lo, hi = h1 * 60 + m1, h2 * 60 + m2
+        t = random.randint(lo, max(lo, hi - 1))
+        return f"{t // 60:02d}:{t % 60:02d}"
+
+    # ----- 打卡 -----
+    def clear_log(self):
+        self.logbox.config(state="normal")
+        self.logbox.delete("1.0", "end")
+        self.logbox.config(state="disabled")
+
+    def punch_now(self):
+        """手動打卡：還沒打上班卡、而且還沒到下班時段 → 算上班；其他都算下班"""
+        today = datetime.now().strftime("%Y-%m-%d")
+        hm = datetime.now().strftime("%H:%M")
+        done_in = self.cfg["state"]["in"][:10] == today
+        kind = "in" if (not done_in and hm < self.cfg["out_from"]) else "out"
+        self.punch(kind, manual=True)
+
+    def stop_punch(self):
+        if self.busy:
+            self.stop_evt.set()
+            self.log("■ 停止中…")
+        else:
+            self.log("目前沒有在打卡")
+
+    def punch(self, kind, manual=False):
+        if self.busy:
+            return
+        self.busy = True
+        self.stop_evt.clear()
+        name = "上班" if kind == "in" else "下班"
+
+        def work():
+            phone = Phone(self.cfg["adb_path"], self.log, self.stop_evt)
+            try:
+                if not phone.connected():
+                    raise RuntimeError("手機沒有連接")
+                self.log(f"開始{name}打卡…")
+                phone.wake()
+                if phone.locked():
+                    time.sleep(1.5)
+                    if phone.locked():
+                        raise RuntimeError("手機在鎖定畫面，無法自動解鎖（請保持 scrcpy 開著，或先解鎖手機）")
+                for attempt in range(1, 4):
+                    try:
+                        phone.run_steps(self.cfg["steps"], self.cfg["account_id"])
+                        break
+                    except RetryNeeded as e:
+                        if getattr(phone, "committed", False) or attempt == 3:
+                            raise RuntimeError(str(e))
+                        if self.stop_evt.is_set():
+                            raise Stopped()
+                        self.log(f"  ⟳ {e}，關掉頁面從「開啟」重跑（第 {attempt + 1} 次）")
+                        for _ in range(2):
+                            phone.run("shell", "input", "keyevent", "KEYCODE_BACK")
+                            time.sleep(1)
+                        time.sleep(2)
+                time.sleep(2)
+                now = datetime.now()
+                self.write_log(f"[系統狀態] ✅ 打卡完成！({now:%Y/%m/%d %H:%M})")
+                self.cfg["state"][kind] = now.strftime("%Y-%m-%d %H:%M")
+                save_cfg(self.cfg)
+                self.log(f"✅ {name}打卡完成 {now:%H:%M}")
+            except Stopped:
+                self.log("■ 已停止打卡")
+            except Exception as e:
+                self.log(f"❌ {name}打卡失敗：{e}")
+                try:
+                    phone.screenshot(os.path.join(APP_DIR, "最後一次失敗畫面.png"))
+                    self.log("  已存「最後一次失敗畫面.png」方便查原因")
+                except Exception:
+                    pass
+                self.write_log(f"[系統狀態] ❌ {name}打卡失敗！({datetime.now():%Y/%m/%d %H:%M}) {e}")
+                self.root.after(0, lambda: self.alert(
+                    f"❌ {name}打卡失敗", f"{e}\n請直接在手機上打卡"))
+            finally:
+                self.busy = False
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def ask_late(self):
+        win = tk.Toplevel(self.root)
+        win.title("還沒打上班卡")
+        win.attributes("-topmost", True)
+        win.geometry("440x260")
+        tk.Label(win, text="今天還沒打上班卡", font=("Microsoft JhengHei UI", 20, "bold")).pack(pady=(24, 6))
+        tk.Label(win, text="已超過自動打卡時間，要現在打嗎？").pack()
+        tk.Button(win, text="現在打上班卡", font=("Microsoft JhengHei UI", 18, "bold"),
+                  bg="#d8f0d8", width=12,
+                  command=lambda: (win.destroy(), self.punch("in"))).pack(pady=12)
+        tk.Button(win, text="不用（今天請假等）", command=win.destroy).pack()
+
+    def warn(self, kind, title, msg):
+        """重要提醒：置頂、搶焦點、發出提示音；同時只留一個視窗"""
+        if self.warn_win:
+            try:
+                self.warn_win.destroy()
+            except Exception:
+                pass
+        win = tk.Toplevel(self.root)
+        self.warn_win = win
+        win.title(title)
+        win.attributes("-topmost", True)
+        win.geometry("520x260")
+        win.configure(bg="#fff3cd")
+        tk.Label(win, text=title, bg="#fff3cd", fg="#b00020",
+                 font=("Microsoft JhengHei UI", 22, "bold")).pack(pady=(24, 8))
+        tk.Label(win, text=msg, bg="#fff3cd", font=("Microsoft JhengHei UI", 14),
+                 justify="center").pack()
+        bf = tk.Frame(win, bg="#fff3cd")
+        bf.pack(pady=16)
+        tk.Button(bf, text="✔ 我已打卡", width=12, bg="#d8f0d8",
+                  font=("Microsoft JhengHei UI", 14, "bold"),
+                  command=lambda: self.mark_done(kind, win)).pack(side="left", padx=8)
+        tk.Button(bf, text="稍後提醒", width=10,
+                  command=win.destroy).pack(side="left", padx=8)
+        win.lift()
+        win.focus_force()
+        try:
+            import winsound
+            for _ in range(3):
+                winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+                time.sleep(0.4)
+        except Exception:
+            self.root.bell()
+
+    def mark_done(self, kind, win=None):
+        """使用者已經自己用手機打卡：記下來，這個時段不再提醒"""
+        now = datetime.now()
+        self.cfg["state"][kind] = now.strftime("%Y-%m-%d %H:%M")
+        save_cfg(self.cfg)
+        name = "上班" if kind == "in" else "下班"
+        self.write_log(f"[系統狀態] ✅ 打卡完成！({now:%Y/%m/%d %H:%M}) 手機手動")
+        self.log(f"✔ 已標記{name}卡（手機手動打卡），不再提醒")
+        if win:
+            win.destroy()
+        self.warn_win = None
+
+    def alert(self, title, msg):
+        win = tk.Toplevel(self.root)
+        win.title(title)
+        win.attributes("-topmost", True)
+        win.geometry("440x200")
+        tk.Label(win, text=title, font=("Microsoft JhengHei UI", 18, "bold")).pack(pady=(24, 8))
+        tk.Label(win, text=msg, font=("Microsoft JhengHei UI", 13)).pack()
+        tk.Button(win, text="知道了", width=10, command=win.destroy).pack(pady=16)
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
