@@ -43,6 +43,7 @@ jobs:
           if ("${{ github.event_name }}" -eq "schedule" -and $last -match [regex]::Escape("scrcpy $new")) { $skip = "true" }
           Write-Host "scrcpy 最新 $new，要略過：$skip"
           "skip=$skip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          exit 0   # 還沒有任何 Release 時查詢會回傳錯誤碼，這裡不算失敗
 
       - name: 安裝 PyInstaller
         if: steps.check.outputs.skip != 'true'
