@@ -43,6 +43,7 @@ TUTORIALS = [
      "插上手機、確認連線，設定上下班打卡時段"),
 ]
 NO_WIN = 0x08000000 if os.name == "nt" else 0
+SCRCPY_TITLE = "LINE 投影 (scrcpy)"   # 跟 LINE 電腦版的視窗名稱區分開
 
 DEFAULT_CFG = {
     "adb_path": "",
@@ -434,6 +435,8 @@ class App:
         self.checking = False
         self.stop_evt = threading.Event()
         self.snooze = {}
+        self.lock_warned = False
+        self.lock_win = None
         self.warn_win = None
         self.miss_count = 0
         root.title(f"LINE 自動打卡小幫手 v{APP_VERSION}")
@@ -441,7 +444,7 @@ class App:
             root.iconbitmap(resource("lineauto.ico"))
         except Exception:
             pass
-        root.geometry("620x720")
+        root.geometry("720x760")
         big = ("Microsoft JhengHei UI", 13)
         root.option_add("*Font", big)
 
@@ -459,6 +462,8 @@ class App:
                   command=self.punch_now).pack(side="left", padx=6)
         tk.Button(bf, text="■ 停止打卡", width=12, bg="#f8d0d0",
                   command=self.stop_punch).pack(side="left", padx=6)
+        tk.Button(bf, text="📴 關手機螢幕", width=12, bg="#e0e4f0",
+                  command=self.screen_off).pack(side="left", padx=6)
         tk.Button(bf, text="打開打卡紀錄", width=12,
                   command=self.open_records).pack(side="left", padx=6)
 
@@ -658,19 +663,88 @@ class App:
                     conn = phone.connected()
                 self.miss_count = 0
             self.miss_count = 0 if conn else self.miss_count + 1
+            locked = bool(conn and not self.busy and phone.locked())
         except Exception:
             conn = False
+            locked = False
         def done():
             try:
                 self.check(bool(conn))
+                self.check_lock(bool(conn), locked)
             except Exception as e:
                 self.log(f"錯誤：{e}")
             finally:
                 self.checking = False
         self.stop_evt = threading.Event()
         self.snooze = {}
+        self.lock_warned = False
+        self.lock_win = None
         self.warn_win = None
         self.root.after(0, done)
+
+    def check_lock(self, conn, locked):
+        """手機接上但停在鎖定畫面 → 提醒解鎖（每次接上只提醒一次，解鎖後自動關閉）"""
+        if not conn:
+            self.lock_warned = False
+        if locked and not self.lock_warned:
+            self.lock_warned = True
+            self.log("⚠ 手機在鎖定畫面，請解鎖一次")
+            self.lock_win = self.popup(
+                "🔒 請解鎖手機",
+                "手機已接上，但停在鎖定畫面\n請解鎖手機一次（scrcpy 會讓它保持不上鎖）\n解鎖後這個視窗會自動關閉")
+        if not locked and self.lock_win is not None:
+            try:
+                self.lock_win.destroy()
+                self.log("✔ 手機已解鎖")
+            except Exception:
+                pass
+            self.lock_win = None
+
+    def popup(self, title, msg):
+        """置頂提醒視窗＋提示音，回傳視窗"""
+        win = tk.Toplevel(self.root)
+        win.title(title)
+        win.attributes("-topmost", True)
+        win.geometry("520x240")
+        win.configure(bg="#e8f0fe")
+        tk.Label(win, text=title, bg="#e8f0fe", fg="#1a3e8c",
+                 font=("Microsoft JhengHei UI", 22, "bold")).pack(pady=(22, 8))
+        tk.Label(win, text=msg, bg="#e8f0fe", font=("Microsoft JhengHei UI", 14),
+                 justify="center").pack()
+        tk.Button(win, text="知道了", width=10, command=win.destroy).pack(pady=14)
+        win.lift()
+        win.focus_force()
+        try:
+            import winsound
+            winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+        except Exception:
+            self.root.bell()
+        return win
+
+    def screen_off(self):
+        """在 scrcpy 視窗送出 Alt+O：關掉手機實體螢幕，scrcpy 照常運作、手機不會上鎖"""
+        if os.name != "nt":
+            return
+        import ctypes
+        from ctypes import wintypes
+        u32 = ctypes.windll.user32
+        hwnd = u32.FindWindowW(None, SCRCPY_TITLE)
+        if not hwnd:
+            self.log("找不到 scrcpy 視窗，請先開啟 scrcpy（其他 → 手動開啟 scrcpy）")
+            return
+        me = u32.GetForegroundWindow()
+        u32.ShowWindow(hwnd, 9)                 # 縮小的話先還原
+        u32.SetForegroundWindow(hwnd)
+        time.sleep(0.3)
+        VK_MENU, VK_O, KEYUP = 0x12, 0x4F, 0x0002
+        u32.keybd_event(VK_MENU, 0, 0, 0)
+        u32.keybd_event(VK_O, 0, 0, 0)
+        u32.keybd_event(VK_O, 0, KEYUP, 0)
+        u32.keybd_event(VK_MENU, 0, KEYUP, 0)
+        time.sleep(0.2)
+        if me:
+            u32.SetForegroundWindow(me)         # 焦點還給打卡小幫手
+        self.log("📴 已關閉手機螢幕（scrcpy 照常運作）")
 
     def scrcpy_alive(self):
         return bool(self.scrcpy_proc and self.scrcpy_proc.poll() is None)
@@ -774,7 +848,7 @@ class App:
             if os.path.exists(icon):
                 env["SCRCPY_ICON_PATH"] = icon          # scrcpy 視窗改用 LINE 圖示
             self.scrcpy_proc = subprocess.Popen(
-                [exe, "--turn-screen-off", "--stay-awake", "--window-title", "LINE",
+                [exe, "--turn-screen-off", "--stay-awake", "--window-title", SCRCPY_TITLE,
                  "--window-height", str(self.cfg.get("scrcpy_height") or 720),
                  "--power-off-on-close"],
                 cwd=os.path.dirname(exe), env=env, creationflags=NO_WIN)
