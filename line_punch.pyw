@@ -24,7 +24,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime
 from tkinter import filedialog, messagebox, ttk
 
-APP_VERSION = "1.0.1"   # 改這裡就會發布新版本
+APP_VERSION = "1.0.2"   # 改這裡就會發布新版本
 APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
 CFG_PATH = os.path.join(APP_DIR, "line_punch_config.json")
 
@@ -433,7 +433,7 @@ class App:
         self.scrcpy_proc = None
         self.checking = False
         self.stop_evt = threading.Event()
-        self.last_warn = {}
+        self.snooze = {}
         self.warn_win = None
         self.miss_count = 0
         root.title(f"LINE 自動打卡小幫手 v{APP_VERSION}")
@@ -668,7 +668,7 @@ class App:
             finally:
                 self.checking = False
         self.stop_evt = threading.Event()
-        self.last_warn = {}
+        self.snooze = {}
         self.warn_win = None
         self.root.after(0, done)
 
@@ -719,21 +719,24 @@ class App:
                                              ("out", done_out, "out_from", "out_to")):
                 if done or not (self.cfg[k_from] <= hm < self.cfg[k_to]):
                     continue
-                last = self.last_warn.get(kind)
-                if last and (now - last).total_seconds() < 300:
+                # 提醒視窗還開著 → 不再開新的
+                if self.warn_win is not None and self.warn_alive():
                     continue
-                self.last_warn[kind] = now
+                # 每個時段一天只提醒一次；按了「稍後提醒」才會 5 分鐘後再提醒
+                snooze = self.snooze.get(kind)
+                if st.get("warn_" + kind, "") == today:
+                    if not snooze or now < snooze:
+                        continue
+                self.snooze.pop(kind, None)
+                st["warn_" + kind] = today
+                save_cfg(self.cfg)
                 name = "上班" if kind == "in" else "下班"
                 self.log(f"⚠ {name}打卡時段，手機沒有連接")
                 self.warn(kind, f"⚠ 該打{name}卡了！",
                           f"手機沒有接上電腦，沒辦法自動打卡\n"
                           f"請現在接上手機（{self.cfg[k_to]} 前）\n或直接用手機打{name}卡")
-        if conn and self.warn_win:
-            try:
-                self.warn_win.destroy()
-            except Exception:
-                pass
-            self.warn_win = None
+        if conn and self.warn_win is not None:
+            self.close_warn(self.warn_win)
 
         if conn and not self.was_connected:
             self.start_scrcpy()
@@ -902,11 +905,9 @@ class App:
 
     def warn(self, kind, title, msg):
         """重要提醒：置頂、搶焦點、發出提示音；同時只留一個視窗"""
-        if self.warn_win:
-            try:
-                self.warn_win.destroy()
-            except Exception:
-                pass
+        if self.warn_win is not None and self.warn_alive():
+            self.warn_win.lift()
+            return
         win = tk.Toplevel(self.root)
         self.warn_win = win
         win.title(title)
@@ -922,8 +923,9 @@ class App:
         tk.Button(bf, text="✔ 我已打卡", width=12, bg="#d8f0d8",
                   font=("Microsoft JhengHei UI", 14, "bold"),
                   command=lambda: self.mark_done(kind, win)).pack(side="left", padx=8)
-        tk.Button(bf, text="稍後提醒", width=10,
-                  command=win.destroy).pack(side="left", padx=8)
+        tk.Button(bf, text="稍後提醒（5 分鐘）", width=16,
+                  command=lambda: self.snooze_warn(kind, win)).pack(side="left", padx=8)
+        win.protocol("WM_DELETE_WINDOW", lambda: self.close_warn(win))
         win.lift()
         win.focus_force()
         try:
@@ -934,6 +936,25 @@ class App:
         except Exception:
             self.root.bell()
 
+    def warn_alive(self):
+        try:
+            return bool(self.warn_win.winfo_exists())
+        except Exception:
+            return False
+
+    def close_warn(self, win):
+        try:
+            win.destroy()
+        except Exception:
+            pass
+        self.warn_win = None
+
+    def snooze_warn(self, kind, win):
+        from datetime import timedelta
+        self.snooze[kind] = datetime.now() + timedelta(minutes=5)
+        self.log("  5 分鐘後再提醒")
+        self.close_warn(win)
+
     def mark_done(self, kind, win=None):
         """使用者已經自己用手機打卡：記下來，這個時段不再提醒"""
         now = datetime.now()
@@ -943,8 +964,7 @@ class App:
         self.write_log(f"[系統狀態] ✅ 打卡完成！({now:%Y/%m/%d %H:%M}) 手機手動")
         self.log(f"✔ 已標記{name}卡（手機手動打卡），不再提醒")
         if win:
-            win.destroy()
-        self.warn_win = None
+            self.close_warn(win)
 
     def alert(self, title, msg):
         win = tk.Toplevel(self.root)
