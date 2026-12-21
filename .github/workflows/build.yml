@@ -1,17 +1,10 @@
 name: Build & Release
 
-# 觸發時機：
-# - 推送到 main → 打包並發布（版本號讀 line_punch.pyw 裡的 APP_VERSION）
-#   同一個版本號重複推送，會更新該版本 Release 的檔案；改了 APP_VERSION 就會建立新的 Release
-# - 在 Actions 頁面手動按「Run workflow」→ 同上
-# - 每週一 09:17（台灣時間）檢查 scrcpy 有沒有新版，有就重新打包並更新 Release
+# 只有手動觸發：確認 line_punch.pyw 沒問題後，
+# 到 GitHub 的 Actions →「Build & Release」→「Run workflow」才會打包並發布。
+# 版本號讀 line_punch.pyw 裡的 APP_VERSION：沒改就更新同一個 Release，改了就建立新的 Release。
 on:
-  push:
-    branches: [main]
-    paths-ignore: ["README.md", ".gitignore", "docs/**"]
   workflow_dispatch:
-  schedule:
-    - cron: "17 1 * * 1"
 
 permissions:
   contents: write
@@ -39,12 +32,7 @@ jobs:
           $m = Select-String -Path line_punch.pyw -Pattern 'APP_VERSION\s*=\s*"([^"]+)"'
           $ver = "v" + $m.Matches[0].Groups[1].Value
           $scrcpy = gh release view --repo Genymobile/scrcpy --json tagName -q .tagName
-          # 排程時：該版本 Release 已經是這版 scrcpy 就跳過
           $skip = "false"
-          if ("${{ github.event_name }}" -eq "schedule") {
-            $body = gh release view $ver --repo $env:GITHUB_REPOSITORY --json body -q .body 2>$null
-            if ($body -match [regex]::Escape("scrcpy $scrcpy")) { $skip = "true" }
-          }
           Write-Host "版本 $ver，scrcpy $scrcpy，略過：$skip"
           "ver=$ver"       | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
           "scrcpy=$scrcpy" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8

@@ -52,8 +52,7 @@ Android 手機插上電腦（USB 偵錯已開）就會在指定時段，自動�
 
 - 主程式：`line_punch.pyw`（Python 3.9+，只用標準函式庫）
 - 圖示：`assets/`
-- 推送到 `main`，GitHub Actions 就會自動打包 EXE 版與原始碼版、附上最新 scrcpy，並發布到 Releases。
+- 發布方式：確認 `line_punch.pyw` 沒問題後推送到 `main`，再到 GitHub 的 **Actions →「Build & Release」→「Run workflow」** 手動執行。會自動下載最新 scrcpy、打包 EXE 版與原始碼版，並發布到 Releases。
 - 版本號在 `line_punch.pyw` 的 `APP_VERSION`。沒改版本號時會更新同一個 Release 的檔案；改了就建立新的 Release。
-- 每週一自動檢查 scrcpy 有沒有新版，有的話自動重新打包並更新 Release。
 
 scrcpy 採 Apache License 2.0，版權屬 Genymobile 與 Romain Vimont。
