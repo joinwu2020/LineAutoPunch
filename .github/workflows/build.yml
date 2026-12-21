@@ -8,7 +8,7 @@ name: Build & Release
 on:
   push:
     branches: [main]
-    paths-ignore: ["README.md", ".gitignore"]
+    paths-ignore: ["README.md", ".gitignore", "docs/**"]
   workflow_dispatch:
   schedule:
     - cron: "17 1 * * 1"

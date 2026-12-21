@@ -14,7 +14,13 @@ Android 手機插上電腦（USB 偵錯已開）就會在指定時段，自動�
 
 **出現「Windows 已保護您的電腦」（SmartScreen）**：按「其他資訊」→「仍要執行」即可。
 
-**被「智慧型應用程式控制」擋住，無法執行**：這是 Windows 11 的功能，會封鎖沒有數位簽章的 EXE，本工具的 EXE 目前沒有簽章。請改用原始碼版：
+**被「智慧型應用程式控制」擋住，無法執行**：這是 Windows 11 的功能，會封鎖沒有數位簽章的 EXE，本工具的 EXE 目前沒有簽章。
+
+查看位置：「Windows 安全性」→「應用程式與瀏覽器控制」→「智慧型應用程式控制」。顯示「開啟」或「評估」時 EXE 可能會被擋；顯示「關閉」（如下圖）時 EXE 可以正常執行。
+
+![智慧型應用程式控制設定畫面](docs/smart-app-control.png)
+
+被擋住時請改用原始碼版：
 
 1. 到 [python.org](https://www.python.org/downloads/) 安裝 Python，安裝時勾選「Add python.exe to PATH」。
 2. 下載 `LineAutoPunch-版本-python.zip`，解壓縮。
