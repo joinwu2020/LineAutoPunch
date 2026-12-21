@@ -1,4 +1,4 @@
-"""產生 docs/reminder.png：上班、下班打卡提醒視窗的模擬截圖（上下排列）
+"""產生 docs/reminder.png：上班、下班打卡提醒＋手機解鎖提醒的模擬截圖（上下排列）
 用法：xvfb-run -s "-screen 0 1280x900x24" python3 tools/render_reminder.py line_punch.pyw docs/reminder.png
 """
 import os, sys, shutil, subprocess, tempfile, runpy
@@ -27,6 +27,23 @@ for kind, name, to in (("in", "上班", app.cfg["in_to"]), ("out", "下班", app
     subprocess.run(["import", "-window", "root", "-crop", f"{ww}x{hh}+{x}+{y}", f])
     shots.append(f)
     w.destroy()
+# 解鎖提醒
+app.lock_win = None
+app.lock_warned = False
+app.check_lock(True, True)
+w = app.lock_win
+w.geometry("+40+40")
+for _ in range(20):
+    root.update()
+x, y, ww, hh = w.winfo_rootx(), w.winfo_rooty(), w.winfo_width(), w.winfo_height()
+f = os.path.join(d, "lock.png")
+subprocess.run(["import", "-window", "root", "-crop", f"{ww}x{hh}+{x}+{y}", f])
+shots.append(f)
 # 上下排列，中間留白
-subprocess.run(["convert", shots[0], "-size", "1x16", "xc:white", shots[1], "-background", "white", "-append", out])
+args = ["convert"]
+for i, f in enumerate(shots):
+    if i:
+        args += ["-size", "1x16", "xc:white"]
+    args.append(f)
+subprocess.run(args + ["-background", "white", "-append", out])
 os._exit(0)
