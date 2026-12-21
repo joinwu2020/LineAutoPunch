@@ -24,7 +24,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime
 from tkinter import filedialog, messagebox, ttk
 
-APP_VERSION = "1.0.0"   # 改這裡就會發布新版本
+APP_VERSION = "1.0.1"   # 改這裡就會發布新版本
 APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
 CFG_PATH = os.path.join(APP_DIR, "line_punch_config.json")
 
@@ -956,7 +956,29 @@ class App:
         tk.Button(win, text="知道了", width=10, command=win.destroy).pack(pady=16)
 
 
+def single_instance():
+    """防止重複執行：已經有一個在跑，就把它叫到最前面，自己結束"""
+    if os.name != "nt":
+        return True
+    import ctypes
+    k32, u32 = ctypes.windll.kernel32, ctypes.windll.user32
+    global _mutex
+    _mutex = k32.CreateMutexW(None, False, "Global\\LineAutoPunch_SingleInstance")
+    if k32.GetLastError() != 183:          # 183 = ERROR_ALREADY_EXISTS
+        return True
+    hwnd = u32.FindWindowW(None, f"LINE 自動打卡小幫手 v{APP_VERSION}")
+    if hwnd:
+        u32.ShowWindow(hwnd, 9)            # SW_RESTORE
+        u32.SetForegroundWindow(hwnd)
+    else:
+        u32.MessageBoxW(None, "LINE 自動打卡小幫手已經在執行中。\n請看工作列或右下角。",
+                        "已經在執行", 0x40 | 0x40000)
+    return False
+
+
 if __name__ == "__main__":
+    if not single_instance():
+        sys.exit(0)
     root = tk.Tk()
     App(root)
     root.mainloop()
