@@ -24,7 +24,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime
 from tkinter import filedialog, messagebox, ttk
 
-APP_VERSION = "1.0.2"   # 改這裡就會發布新版本
+APP_VERSION = "1.0.3"   # 改這裡就會發布新版本
 APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
 CFG_PATH = os.path.join(APP_DIR, "line_punch_config.json")
 
@@ -53,7 +53,8 @@ DEFAULT_CFG = {
     "out_from": "17:05",           # 下班自動打卡區間
     "out_to": "17:30",
     "auto_scrcpy": True,
-    "scrcpy_height": "720",        # scrcpy 視窗高度（像素）           # 手機接上時自動開 scrcpy（讓手機保持清醒不上鎖）
+    "scrcpy_height": "720",
+    "hw_keyboard": True,           # scrcpy 模擬實體鍵盤：手機螢幕小鍵盤不會跳出來        # scrcpy 視窗高度（像素）           # 手機接上時自動開 scrcpy（讓手機保持清醒不上鎖）
     "days": [True, True, True, True, True, False, False],   # 週一～週日
     "steps": "開啟\n等待 2\n選單 1 1\n等待 5\n考勤打卡\n等待 15\n確定打卡\n等待 3\n確認 打卡成功",
     "state": {"in": "", "out": "", "in_target": "", "out_target": ""},
@@ -437,6 +438,7 @@ class App:
         self.snooze = {}
         self.lock_warned = False
         self.lock_win = None
+        self.offline_count = 0
         self.warn_win = None
         self.miss_count = 0
         root.title(f"LINE 自動打卡小幫手 v{APP_VERSION}")
@@ -545,6 +547,9 @@ class App:
         self.vars["scrcpy_height"] = tk.StringVar(value=str(self.cfg.get("scrcpy_height", "720")))
         tk.Entry(hf, textvariable=self.vars["scrcpy_height"], width=6, justify="center").pack(side="left", padx=6)
         tk.Label(hf, text="像素（1080P 螢幕建議 720，重開 scrcpy 才生效）", fg="gray").pack(side="left")
+        self.hw_keyboard = tk.BooleanVar(value=self.cfg.get("hw_keyboard", True))
+        tk.Checkbutton(t3, text="用電腦鍵盤打字（手機螢幕小鍵盤不會跳出來，重開 scrcpy 才生效）",
+                       variable=self.hw_keyboard).pack(anchor="w", padx=8, pady=(6, 0))
         tk.Button(t3, text="手動開啟 scrcpy", command=self.start_scrcpy).pack(anchor="w", padx=8, pady=(6, 0))
         tk.Button(t3, text="設為開機自動執行", command=self.autostart).pack(anchor="w", padx=8, pady=12)
 
@@ -626,6 +631,7 @@ class App:
             self.cfg[k] = v.get().strip()
         self.cfg["days"] = [v.get() for v in self.day_vars]
         self.cfg["auto_scrcpy"] = self.auto_scrcpy.get()
+        self.cfg["hw_keyboard"] = self.hw_keyboard.get()
         self.cfg["steps"] = self.steps.get("1.0", "end").strip()
         save_cfg(self.cfg)
         self.log("設定已儲存")
@@ -663,10 +669,11 @@ class App:
                     conn = phone.connected()
                 self.miss_count = 0
             self.miss_count = 0 if conn else self.miss_count + 1
-            locked = bool(conn and not self.busy and phone.locked())
+            # None = 不確定（沒接上或正在打卡），不拿來判斷
+            locked = phone.locked() if (conn and not self.busy) else None
         except Exception:
             conn = False
-            locked = False
+            locked = None
         def done():
             try:
                 self.check(bool(conn))
@@ -679,25 +686,42 @@ class App:
         self.snooze = {}
         self.lock_warned = False
         self.lock_win = None
+        self.offline_count = 0
         self.warn_win = None
         self.root.after(0, done)
 
     def check_lock(self, conn, locked):
-        """手機接上但停在鎖定畫面 → 提醒解鎖（每次接上只提醒一次，解鎖後自動關閉）"""
-        if not conn:
+        """手機接上但停在鎖定畫面 → 提醒解鎖
+        - 連續 30 秒偵測不到手機才算拔掉（adb 偶爾短暫斷線不算）
+        - 提醒過一次後，要等手機解鎖過、又被鎖上，才會再提醒
+        """
+        self.offline_count = 0 if conn else self.offline_count + 1
+        if self.offline_count >= 3:
             self.lock_warned = False
-        if locked and not self.lock_warned:
-            self.lock_warned = True
-            self.log("⚠ 手機在鎖定畫面，請解鎖一次")
-            self.lock_win = self.popup(
-                "🔒 請解鎖手機",
-                "手機已接上，但停在鎖定畫面\n請解鎖手機一次（scrcpy 會讓它保持不上鎖）\n解鎖後這個視窗會自動關閉")
-        if not locked and self.lock_win is not None:
+        if locked is None:
+            return
+        win_alive = False
+        if self.lock_win is not None:
             try:
-                self.lock_win.destroy()
-                self.log("✔ 手機已解鎖")
+                win_alive = bool(self.lock_win.winfo_exists())
             except Exception:
-                pass
+                win_alive = False
+        if locked:
+            if not self.lock_warned and not win_alive:
+                self.lock_warned = True
+                self.log("⚠ 手機在鎖定畫面，請解鎖一次")
+                self.lock_win = self.popup(
+                    "🔒 請解鎖手機",
+                    "手機已接上，但停在鎖定畫面\n請解鎖手機一次（scrcpy 會讓它保持不上鎖）\n解鎖後這個視窗會自動關閉")
+        else:
+            if self.lock_warned:
+                self.log("✔ 手機已解鎖")
+            self.lock_warned = False
+            if win_alive:
+                try:
+                    self.lock_win.destroy()
+                except Exception:
+                    pass
             self.lock_win = None
 
     def popup(self, title, msg):
@@ -850,7 +874,8 @@ class App:
             self.scrcpy_proc = subprocess.Popen(
                 [exe, "--turn-screen-off", "--stay-awake", "--window-title", SCRCPY_TITLE,
                  "--window-height", str(self.cfg.get("scrcpy_height") or 720),
-                 "--power-off-on-close"],
+                 "--power-off-on-close"]
+                + (["--keyboard=uhid"] if self.cfg.get("hw_keyboard", True) else []),
                 cwd=os.path.dirname(exe), env=env, creationflags=NO_WIN)
             self.log("已自動開啟 scrcpy（手機會保持清醒）")
         except Exception as e:
