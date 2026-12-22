@@ -24,7 +24,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-APP_VERSION = "1.0.4"   # 改這裡就會發布新版本
+APP_VERSION = "1.0.5"   # 改這裡就會發布新版本
 APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
 CFG_PATH = os.path.join(APP_DIR, "line_punch_config.json")
 
@@ -58,6 +58,8 @@ DEFAULT_CFG = {
     "hw_keyboard": True,           # scrcpy 模擬實體鍵盤：手機螢幕小鍵盤不會跳出來
     "days": [True, True, True, True, True, False, False],   # 週一～週日
     "steps": "開啟\n等待 2\n選單 1 1\n等待 5\n考勤打卡\n等待 15\n確定打卡\n等待 3\n確認 打卡成功",
+    "wifi": False,                 # 插 USB 時自動開啟 WiFi 連線，之後可以改插充電器
+    "wifi_addr": "",               # 上次成功的 WiFi 位址，例如 192.168.1.50:5555
     "step_sets": {},               # 多組打卡步驟 {名稱: 步驟}
     "step_current": "預設步驟",     # 目前使用的那一組
     "state": {"in": "", "out": "", "in_target": "", "out_target": ""},
@@ -201,20 +203,74 @@ class Phone:
         if self.stop.wait(sec):
             raise Stopped("已手動停止")
 
+    serial = ""                                    # 目前操作的裝置（USB 序號或 WiFi 位址），全程式共用
+    SERVER_CMDS = ("devices", "connect", "disconnect", "kill-server", "start-server", "-s")
+
     def run(self, *args, binary=False, timeout=20):
-        r = subprocess.run([self.adb, *args], capture_output=True,
+        pick = ["-s", Phone.serial] if Phone.serial and args[0] not in self.SERVER_CMDS else []
+        r = subprocess.run([self.adb, *pick, *args], capture_output=True,
                            timeout=timeout, creationflags=NO_WIN)
         return r.stdout if binary else r.stdout.decode("utf-8", "ignore")
 
-    def connected(self):
-        """True=已連接 False=沒連接 None=adb 本身卡住/出錯"""
+    def devices(self):
+        """{裝置: 狀態}，WiFi 裝置的名稱是 IP:埠號"""
+        out = self.run("devices", timeout=6)
+        return dict(re.findall(r"^(\S+)\t(\S+)", out, re.M))
+
+    def connected(self, wifi_addr=""):
+        """True=已連接 False=沒連接 None=adb 本身卡住/出錯。順便決定要操作哪一台：
+        目前這台還在就不換；否則 WiFi 優先（拔 USB 換充電器時投影才不會斷），再來 USB"""
         if not self.adb or not os.path.exists(self.adb):
             return False
         try:
-            out = self.run("devices", timeout=6)
+            devs = self.devices()
+            if wifi_addr and devs.get(wifi_addr) != "device" and Phone.serial not in \
+                    [d for d, st in devs.items() if st == "device" and ":" not in d]:
+                if wifi_addr in devs:                       # offline：先清掉再重連
+                    self.run("disconnect", wifi_addr, timeout=6)
+                try:
+                    self.run("connect", wifi_addr, timeout=6)
+                except subprocess.TimeoutExpired:
+                    pass                                    # 手機不在這個網路
+                devs = self.devices()
         except Exception:
             return None
-        return bool(re.search(r"\tdevice\b", out))
+        ready = [d for d, st in devs.items() if st == "device"]
+        if Phone.serial not in ready:
+            Phone.serial = wifi_addr if wifi_addr in ready else next(iter(ready), "")
+        return bool(ready)
+
+    def usb_serial(self):
+        return next((d for d, st in self.devices().items() if st == "device" and ":" not in d), "")
+
+    def enable_wifi(self, usb):
+        """手機插著 USB 時開啟 WiFi 偵錯並連上，回傳 WiFi 位址"""
+        out = self.run("-s", usb, "shell", "ip -o -4 addr show wlan0")
+        m = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", out)
+        if not m:
+            raise RuntimeError("手機沒有連 WiFi")
+        addr = m.group(1) + ":5555"
+        if self.run("-s", usb, "shell", "getprop service.adb.tcp.port").strip() != "5555":
+            self.run("-s", usb, "tcpip", "5555")            # 會讓 USB 連線短暫中斷
+            self.sleep(2)
+        for _ in range(4):
+            try:
+                self.run("connect", addr, timeout=6)
+            except subprocess.TimeoutExpired:
+                pass
+            if self.devices().get(addr) == "device":
+                Phone.serial = addr
+                return addr
+            self.sleep(1.5)
+        raise RuntimeError("電腦連不到手機，兩邊要在同一個網路，公司 WiFi 也可能擋裝置互連")
+
+    def disable_wifi(self, addr):
+        """切回只用 USB，關掉手機上的網路偵錯"""
+        if self.devices().get(addr) == "device":
+            self.run("-s", addr, "usb")
+        self.run("disconnect", addr, timeout=6)
+        if Phone.serial == addr:
+            Phone.serial = ""
 
     def restart_server(self):
         for args in (("kill-server",), ("start-server",)):
@@ -616,6 +672,8 @@ class App:
         self.busy = False
         self.was_connected = False
         self.scrcpy_proc = None
+        self.scrcpy_serial = ""
+        self.wifi_tried = False
         self.rec = None
         self.checking = False
         self.stop_evt = threading.Event()
@@ -736,6 +794,9 @@ class App:
         self.auto_scrcpy = tk.BooleanVar(value=self.cfg.get("auto_scrcpy", True))
         tk.Checkbutton(t3, text="手機接上時自動開 scrcpy 投影（建議勾選，手機才不會鎖住）",
                        variable=self.auto_scrcpy).pack(anchor="w", padx=8, pady=(12, 0))
+        self.wifi = tk.BooleanVar(value=self.cfg.get("wifi", False))
+        tk.Checkbutton(t3, text="插 USB 時自動開啟 WiFi 連線（之後可拔掉，改插一般充電器）",
+                       variable=self.wifi).pack(anchor="w", padx=8, pady=(6, 0))
         hf = tk.Frame(t3)
         hf.pack(anchor="w", padx=8, pady=(6, 0))
         tk.Label(hf, text="scrcpy 視窗高度").pack(side="left")
@@ -827,6 +888,19 @@ class App:
         self.cfg["days"] = [v.get() for v in self.day_vars]
         self.cfg["auto_scrcpy"] = self.auto_scrcpy.get()
         self.cfg["hw_keyboard"] = self.hw_keyboard.get()
+        was, self.cfg["wifi"] = self.cfg.get("wifi"), self.wifi.get()
+        if self.cfg["wifi"] and not was:
+            self.wifi_tried = False
+        elif was and not self.cfg["wifi"] and self.cfg["wifi_addr"]:
+            addr, self.cfg["wifi_addr"] = self.cfg["wifi_addr"], ""
+
+            def off():
+                try:
+                    Phone(self.cfg["adb_path"], self.log).disable_wifi(addr)
+                    self.log("已關閉 WiFi 連線，改用 USB")
+                except Exception as e:
+                    self.log(f"關閉 WiFi 連線失敗（手機重開機也會關閉）：{e}")
+            threading.Thread(target=off, daemon=True).start()
         if not self.rec:                           # 錄製中編輯框是半成品，不存
             self.keep_steps()
         # 改了區間，已經挑好的預定時間不在新區間內就重挑
@@ -902,7 +976,7 @@ class App:
         self.cfg["account_id"] = self.vars["account_id"].get().strip()
         phone = Phone(self.cfg["adb_path"], self.log)
         try:
-            if not phone.connected():
+            if not phone.connected(self.cfg.get("wifi_addr", "") if self.cfg.get("wifi") else ""):
                 self.log("手機沒有連接，不能錄製")
                 return
             size = phone.screen_size()
@@ -996,13 +1070,16 @@ class App:
         """在背景檢查手機，adb 卡住也不會讓視窗當掉"""
         phone = Phone(self.cfg["adb_path"], self.log)
         try:
-            conn = phone.connected()
+            wifi = self.cfg.get("wifi_addr", "") if self.cfg.get("wifi") else ""
+            conn = phone.connected(wifi)
+            if self.cfg.get("wifi") and conn and not self.busy and not self.rec:
+                self.setup_wifi(phone)
             if conn is None or (not conn and not self.busy and self.miss_count >= 6):
                 # adb 卡住，或連續 1 分鐘偵測不到 → 重啟 adb 服務再試一次
                 if not self.scrcpy_alive():
                     self.log("adb 沒反應，重新啟動 adb…")
                     phone.restart_server()
-                    conn = phone.connected()
+                    conn = phone.connected(wifi)
                 self.miss_count = 0
             self.miss_count = 0 if conn else self.miss_count + 1
             # None = 不確定（沒接上或正在打卡），不拿來判斷
@@ -1019,6 +1096,26 @@ class App:
             finally:
                 self.checking = False
         self.root.after(0, done)
+
+    def setup_wifi(self, phone):
+        """插上 USB 時開好 WiFi 連線（每次插上只試一次）"""
+        usb = phone.usb_serial()
+        if not usb:
+            self.wifi_tried = False
+            return
+        if self.wifi_tried or ":" in Phone.serial:
+            return
+        self.wifi_tried = True
+        self.log("正在開啟 WiFi 連線…")
+        try:
+            addr = phone.enable_wifi(usb)
+        except Exception as e:
+            self.log(f"⚠ WiFi 連線失敗，繼續用 USB：{e}")
+            phone.connected()
+            return
+        self.cfg["wifi_addr"] = addr
+        save_cfg(self.cfg)
+        self.log(f"✔ WiFi 已連線（{addr}），可以拔掉 USB 改插充電器")
 
     def check_lock(self, conn, locked):
         """手機接上但停在鎖定畫面 → 提醒解鎖
@@ -1108,7 +1205,7 @@ class App:
         today = now.strftime("%Y-%m-%d")
         hm = now.strftime("%H:%M")
         st = self.cfg["state"]
-        self.status.config(text="📱 手機已連接" if conn else "手機未連接",
+        self.status.config(text=("📱 手機已連接（WiFi）" if ":" in Phone.serial else "📱 手機已連接") if conn else "手機未連接",
                            fg="#1a7f1a" if conn else "#999")
         self.today.config(text=f"今天　上班：{st['in'][11:] if st['in'][:10] == today else '—'}"
                                f"　　下班：{st['out'][11:] if st['out'][:10] == today else '—'}")
@@ -1166,7 +1263,12 @@ class App:
         if conn and self.warn_win is not None:
             self.close_warn(self.warn_win)
 
-        if conn and not self.was_connected:
+        dropped = self.scrcpy_proc is not None and self.scrcpy_proc.poll() == 2   # 2 = 連線中斷（自己關視窗是 0）
+        moved = self.scrcpy_alive() and self.scrcpy_serial != Phone.serial         # USB ↔ WiFi 換了
+        if conn and not self.busy and not self.rec and (not self.was_connected or dropped or moved):
+            if moved:
+                self.scrcpy_proc.terminate()
+                self.scrcpy_proc.wait(timeout=5)
             self.start_scrcpy()
         self.was_connected = conn
 
@@ -1203,10 +1305,13 @@ class App:
                 env["SCRCPY_ICON_PATH"] = icon          # scrcpy 視窗改用 LINE 圖示
             self.scrcpy_proc = subprocess.Popen(
                 [exe, "--turn-screen-off", "--stay-awake", "--window-title", SCRCPY_TITLE,
-                 "--window-height", str(self.cfg.get("scrcpy_height") or 720),
-                 "--power-off-on-close"]
+                 "--window-height", str(self.cfg.get("scrcpy_height") or 720)]
+                + ([f"--serial={Phone.serial}"] if Phone.serial else [])
+                # WiFi 偶爾斷線時不能順便關手機，否則會鎖住；畫質降一點比較順
+                + (["--video-bit-rate=4M", "--max-fps=30"] if ":" in Phone.serial else ["--power-off-on-close"])
                 + (["--keyboard=uhid"] if self.cfg.get("hw_keyboard", True) else []),
                 cwd=os.path.dirname(exe), env=env, creationflags=NO_WIN)
+            self.scrcpy_serial = Phone.serial
             self.log("已自動開啟 scrcpy（手機會保持清醒）")
         except Exception as e:
             self.log(f"開啟 scrcpy 失敗：{e}")
@@ -1278,7 +1383,7 @@ class App:
         def work():
             phone = Phone(self.cfg["adb_path"], self.log, self.stop_evt)
             try:
-                if not phone.connected():
+                if not phone.connected(self.cfg.get("wifi_addr", "") if self.cfg.get("wifi") else ""):
                     raise RuntimeError("手機沒有連接")
                 self.log(f"開始{name}打卡…")
                 phone.wake()
