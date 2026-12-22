@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """
 LINE 自動打卡小幫手
-- 手機插上電腦（USB 偵錯已開）→ 到「最早打卡時間」自動上班打卡
-- 到「下班提醒時間」跳出大按鈕，按下才下班打卡
+- 在設定的區間內，手機插著就自動打卡；沒插就跳提醒
+- 打卡步驟可以存多組，也可以錄製在 scrcpy 上的點擊
 - 每次打卡都會記錄到 TYL_Auto.txt
 - 手機接上時自動開 scrcpy，讓手機保持清醒、不上鎖
 需要：Python 3.9+、scrcpy 資料夾裡的 adb.exe（不需另外安裝套件）
@@ -21,10 +21,10 @@ import http.server
 import socketserver
 import tkinter as tk
 import xml.etree.ElementTree as ET
-from datetime import datetime
-from tkinter import filedialog, messagebox, ttk
+from datetime import datetime, timedelta
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
-APP_VERSION = "1.0.3"   # 改這裡就會發布新版本
+APP_VERSION = "1.0.4"   # 改這裡就會發布新版本
 APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
 CFG_PATH = os.path.join(APP_DIR, "line_punch_config.json")
 
@@ -42,6 +42,7 @@ TUTORIALS = [
     ("2. 連接手機、設定打卡時間", "https://youtu.be/JpLpDqaMv2c", (1027, 818),
      "插上手機、確認連線，設定上下班打卡時段"),
 ]
+STEPS_HINT = "開啟 / 選單 1 1 / 按鈕文字 / 等待 2 / 等到 文字 / 確認 文字 / 座標 50 90 / 滑動 50 80 50 30"
 NO_WIN = 0x08000000 if os.name == "nt" else 0
 SCRCPY_TITLE = "LINE 投影 (scrcpy)"   # 跟 LINE 電腦版的視窗名稱區分開
 
@@ -54,9 +55,11 @@ DEFAULT_CFG = {
     "out_to": "17:30",
     "auto_scrcpy": True,
     "scrcpy_height": "720",
-    "hw_keyboard": True,           # scrcpy 模擬實體鍵盤：手機螢幕小鍵盤不會跳出來        # scrcpy 視窗高度（像素）           # 手機接上時自動開 scrcpy（讓手機保持清醒不上鎖）
+    "hw_keyboard": True,           # scrcpy 模擬實體鍵盤：手機螢幕小鍵盤不會跳出來
     "days": [True, True, True, True, True, False, False],   # 週一～週日
     "steps": "開啟\n等待 2\n選單 1 1\n等待 5\n考勤打卡\n等待 15\n確定打卡\n等待 3\n確認 打卡成功",
+    "step_sets": {},               # 多組打卡步驟 {名稱: 步驟}
+    "step_current": "預設步驟",     # 目前使用的那一組
     "state": {"in": "", "out": "", "in_target": "", "out_target": ""},
 }
 
@@ -76,6 +79,11 @@ def load_cfg():
             pass
     cfg.pop("steps_in", None)
     cfg.pop("steps_out", None)
+    if not cfg["step_sets"]:                           # 舊版只有一組：變成第一組
+        cfg["step_sets"] = {"預設步驟": cfg["steps"]}
+    if cfg["step_current"] not in cfg["step_sets"]:
+        cfg["step_current"] = next(iter(cfg["step_sets"]))
+    cfg["steps"] = cfg["step_sets"][cfg["step_current"]]
     if not cfg.get("account_id"):
         cfg["account_id"] = DEFAULT_CFG["account_id"]
     if not cfg["adb_path"]:
@@ -140,6 +148,47 @@ class RetryNeeded(Exception):
 
 
 RETRY_WORDS = ("逾時", "請先確認是否可取用位置")
+
+
+def bounds(n):
+    m = re.findall(r"-?\d+", n.get("bounds", ""))
+    return tuple(map(int, m)) if len(m) == 4 else None
+
+
+def match_text(root, text):
+    """找文字的位置；同樣的字有好幾個時，取畫面最下面（最新）的那一個"""
+    exact, partial = None, None   # 取畫面最下面（最新）的那一個
+    for n in root.iter("node"):
+        label = (n.get("text") or "") + "|" + (n.get("content-desc") or "")
+        if text not in label:
+            continue
+        m = re.findall(r"\d+", n.get("bounds", ""))
+        if len(m) != 4:
+            continue
+        x1, y1, x2, y2 = map(int, m)
+        pt = ((x1 + x2) // 2, (y1 + y2) // 2)
+        if text in ((n.get("text") or ""), (n.get("content-desc") or "")):
+            if not exact or pt[1] > exact[1]:
+                exact = pt
+        else:
+            if not partial or pt[1] > partial[1]:
+                partial = pt
+    return exact or partial
+
+
+def is_recent(label, since):
+    """訊息裡的打卡時間是不是這次打的（避免把早上的「打卡成功」當成下班的）"""
+    m = re.search(r"(\d{4}/\d{2}/\d{2})\s+(\d{1,2}:\d{2})", label)
+    if not m:
+        return True
+    return datetime.strptime(" ".join(m.groups()), "%Y/%m/%d %H:%M") >= since - timedelta(minutes=2)
+
+
+def is_tap(line):
+    """這一行是不是會點手機畫面的步驟"""
+    if not line or line in ("開啟", "主畫面"):
+        return False
+    return not line.startswith(("等待", "等到", "確認", "傳送", "滑動"))
 
 
 class Phone:
@@ -207,37 +256,24 @@ class Phone:
                  "-d", f"https://line.me/R/oaMessage/{acc}/")
         self.sleep(4)
 
-    def find_text(self, text):
-        self.run("shell", "uiautomator", "dump", "/sdcard/ui.xml")
-        xml = self.run("exec-out", "cat", "/sdcard/ui.xml")
+    def dump(self):
+        """讀取目前畫面的內容；先刪舊檔，讀取失敗時才不會拿到上一個畫面"""
         try:
-            root = ET.fromstring(xml[xml.find("<"):])
-        except Exception:
+            xml = self.run("exec-out", "rm -f /sdcard/ui.xml; uiautomator dump /sdcard/ui.xml "
+                                       ">/dev/null 2>&1; cat /sdcard/ui.xml 2>/dev/null")
+            return ET.fromstring(xml[xml.find("<"):])
+        except (ET.ParseError, subprocess.TimeoutExpired):
             return None
-        exact, partial = None, None   # 取畫面最下面（最新）的那一個
-        for n in root.iter("node"):
-            label = (n.get("text") or "") + "|" + (n.get("content-desc") or "")
-            if text not in label:
-                continue
-            m = re.findall(r"\d+", n.get("bounds", ""))
-            if len(m) != 4:
-                continue
-            x1, y1, x2, y2 = map(int, m)
-            pt = ((x1 + x2) // 2, (y1 + y2) // 2)
-            if text in ((n.get("text") or ""), (n.get("content-desc") or "")):
-                if not exact or pt[1] > exact[1]:
-                    exact = pt
-            else:
-                if not partial or pt[1] > partial[1]:
-                    partial = pt
-        return exact or partial
+
+    def find_text(self, text):
+        root = self.dump()
+        if root is None:
+            return None
+        return match_text(root, text)
 
     def find_bounds(self, res_id):
-        self.run("shell", "uiautomator", "dump", "/sdcard/ui.xml")
-        xml = self.run("exec-out", "cat", "/sdcard/ui.xml")
-        try:
-            root = ET.fromstring(xml[xml.find("<"):])
-        except Exception:
+        root = self.dump()
+        if root is None:
             return None
         for n in root.iter("node"):
             if (n.get("resource-id") or "").endswith(res_id):
@@ -252,11 +288,8 @@ class Phone:
 
     def bottom_left_button(self):
         """鍵盤模式時，左下角切換回功能選單的 ☰ 按鈕"""
-        self.run("shell", "uiautomator", "dump", "/sdcard/ui.xml")
-        xml = self.run("exec-out", "cat", "/sdcard/ui.xml")
-        try:
-            root = ET.fromstring(xml[xml.find("<"):])
-        except Exception:
+        root = self.dump()
+        if root is None:
             return None
         w, h = self.screen_size()
         best = None
@@ -275,17 +308,14 @@ class Phone:
             return ((best[0] + best[2]) // 2, (best[1] + best[3]) // 2)
         return None
 
-    def has_text(self, *words):
+    def has_text(self, *words, since=None):
         """畫面上是否有某一則文字同時包含所有 words"""
-        self.run("shell", "uiautomator", "dump", "/sdcard/ui.xml")
-        xml = self.run("exec-out", "cat", "/sdcard/ui.xml")
-        try:
-            root = ET.fromstring(xml[xml.find("<"):])
-        except Exception:
+        root = self.dump()
+        if root is None:
             return False
         for n in root.iter("node"):
             label = (n.get("text") or "") + (n.get("content-desc") or "")
-            if all(w in label for w in words):
+            if all(w in label for w in words) and (since is None or is_recent(label, since)):
                 return True
         return False
 
@@ -329,12 +359,13 @@ class Phone:
            按鈕上的文字      → 找到該文字就點
            等待 2            → 等 2 秒
            座標 50 90        → 點螢幕 寬50% 高90% 的位置（圖片按鈕用）
+           滑動 50 80 50 30  → 從 (50%,80%) 滑到 (50%,30%)
         """
         w, h = self.screen_size()
-        for raw in steps_text.splitlines():
-            line = raw.strip()
-            if not line:
-                continue
+        started = datetime.now()
+        lines = [x.strip() for x in steps_text.splitlines() if x.strip()]
+        last_tap = max((i for i, x in enumerate(lines) if is_tap(x)), default=-1)
+        for i, line in enumerate(lines):
             if line == "開啟":
                 acc = account_id.strip()
                 if not acc:
@@ -372,12 +403,12 @@ class Phone:
                 self.log(f"  確認畫面出現「{want}」（{today}）")
                 ok = False
                 for _ in range(20):
-                    if self.has_text(want, today):
+                    if self.has_text(want, today, since=started):
                         ok = True
                         break
                     self.sleep(1)
                 if not ok:
-                    raise RuntimeError(f"沒看到今天的「{want}」訊息，請在手機上確認")
+                    raise RuntimeError(f"沒看到這次的「{want}」訊息，請在手機上確認")
             elif line.startswith("選單"):
                 # 選單 列 欄：點官方帳號圖片選單（3 欄 x 2 列）的某一格
                 r, c = map(int, re.findall(r"\d+", line)[:2])
@@ -405,7 +436,14 @@ class Phone:
             elif line.startswith("座標"):
                 px, py = map(float, re.findall(r"[\d.]+", line)[:2])
                 self.log(f"  點座標 {px}% {py}%")
+                self.committed = self.committed or i == last_tap   # 最後一下可能就是「確定打卡」
                 self.tap(int(w * px / 100), int(h * py / 100))
+                self.sleep(1.5)
+            elif line.startswith("滑動"):
+                x1, y1, x2, y2 = map(float, re.findall(r"[\d.]+", line)[:4])
+                self.log(f"  {line}")
+                self.run("shell", "input", "swipe", str(int(w * x1 / 100)), str(int(h * y1 / 100)),
+                         str(int(w * x2 / 100)), str(int(h * y2 / 100)), "400")
                 self.sleep(1.5)
             else:
                 pt = None
@@ -419,10 +457,155 @@ class Phone:
                 if not pt:
                     raise RetryNeeded(f"畫面上找不到「{line}」")
                 self.log(f"  點「{line}」")
+                self.committed = self.committed or "確定" in line or i == last_tap
                 self.tap(*pt)
-                if "確定" in line:
-                    self.committed = True
                 self.sleep(1.5)
+
+
+# ---------------- 錄製 scrcpy 上的點擊 ----------------
+def describe_tap(root, px, py, w, h):
+    """把點擊位置換成步驟：優先用按鈕文字或選單格，認不出來才用座標"""
+    x, y = w * px / 100, h * py / 100
+    coord = f"座標 {px:.1f} {py:.1f}"
+    if root is None:
+        return coord
+
+    def inside(b):
+        return b and b[0] <= x <= b[2] and b[1] <= y <= b[3]
+
+    def labels(n):
+        return {t.strip() for t in (n.get("text") or "", n.get("content-desc") or "") if t.strip()}
+
+    named, clickable = [], []
+    for n in root.iter("node"):
+        b = bounds(n)
+        if not inside(b):
+            continue
+        area = (b[2] - b[0]) * (b[3] - b[1])
+        if (n.get("resource-id") or "").endswith("oa_richmenu_imageview"):
+            col = min(3, int((x - b[0]) * 3 / max(1, b[2] - b[0])) + 1)
+            row = min(2, int((y - b[1]) * 2 / max(1, b[3] - b[1])) + 1)
+            return f"選單 {row} {col}"
+        if labels(n):
+            named.append((area, n))
+        if n.get("clickable") == "true":
+            clickable.append((area, n))
+    target, words = None, set()
+    if clickable:                                  # 點在按鈕上、文字外面
+        target = min(clickable, key=lambda t: t[0])[1]
+        words = set().union(*(labels(c) for c in target.iter("node")))
+    if len(words) != 1 and named:
+        target = min(named, key=lambda t: t[0])[1]
+        words = labels(target)
+    if len(words) != 1:
+        return coord
+    word = words.pop()
+    if len(word) > 20 or "\n" in word or not is_tap(word) or word.startswith(("選單", "座標")):
+        return coord
+    # 重播時會點到的位置必須就在這個按鈕上，否則改用座標
+    pt, b = match_text(root, word), bounds(target)
+    if not pt or not (b[0] <= pt[0] <= b[2] and b[1] <= pt[1] <= b[3]):
+        return coord
+    return word
+
+
+class ScrcpyMouse:
+    """讀取滑鼠左鍵，換算成手機畫面的百分比位置（只看 scrcpy 視窗裡的點擊）"""
+
+    def __init__(self, phone_w, phone_h):
+        import ctypes
+        from ctypes import wintypes
+        self.ct, self.wt = ctypes, wintypes
+        self.u = u = ctypes.WinDLL("user32")
+        u.FindWindowW.restype = u.WindowFromPoint.restype = u.GetAncestor.restype = wintypes.HWND
+        u.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+        u.WindowFromPoint.argtypes = [wintypes.POINT]
+        u.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        u.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+        u.ScreenToClient.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+        u.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        u.GetAsyncKeyState.restype = ctypes.c_short
+        self.ratio = phone_w / phone_h
+        u.GetAsyncKeyState(1)                      # 清掉之前的按鍵狀態
+
+    def window(self):
+        return self.u.FindWindowW(None, SCRCPY_TITLE)
+
+    def pressed(self):
+        return bool(self.u.GetAsyncKeyState(1) & 0x8000)
+
+    def pos(self):
+        """回傳 (寬%, 高%)；不在 scrcpy 的手機畫面上則回傳 None"""
+        hwnd, pt = self.window(), self.wt.POINT()
+        self.u.GetCursorPos(self.ct.byref(pt))
+        if not hwnd or self.u.GetAncestor(self.u.WindowFromPoint(pt), 2) != hwnd:
+            return None
+        r = self.wt.RECT()
+        self.u.ScreenToClient(hwnd, self.ct.byref(pt))
+        self.u.GetClientRect(hwnd, self.ct.byref(r))
+        return to_percent(pt.x, pt.y, r.right, r.bottom, self.ratio)
+
+
+def to_percent(x, y, cw, ch, ratio):
+    """視窗座標 → 手機畫面百分比（扣掉視窗比例不同時的黑邊）"""
+    if cw <= 0 or ch <= 0:
+        return None
+    w, h = (cw, cw / ratio) if cw / ch < ratio else (ch * ratio, ch)
+    px, py = (x - (cw - w) / 2) / w * 100, (y - (ch - h) / 2) / h * 100
+    return (px, py) if 0 <= px <= 100 and 0 <= py <= 100 else None
+
+
+class Recorder:
+    """把點擊整理成步驟文字。畫面內容由背景持續讀取，點擊時拿點之前的畫面來認按鈕"""
+
+    def __init__(self, phone, size, on_step):
+        self.phone, self.size, self.on_step = phone, size, on_step
+        self.lines = ["開啟"]
+        self.snap = None                           # (開始讀取, 讀完, 畫面內容)
+        self.last = self.last_activity = time.monotonic()
+        self.down = None
+        self.stop = threading.Event()
+
+    def read_loop(self):
+        while not self.stop.is_set():
+            t0 = time.monotonic()
+            try:
+                root = self.phone.dump()
+            except Exception:
+                root = None
+            if root is not None:
+                self.snap = (t0, time.monotonic(), root)
+            self.stop.wait(0.2)
+
+    def ready(self):
+        """上一次點擊之後的新畫面讀好了沒"""
+        return bool(self.snap and self.snap[0] >= self.last + 0.3)
+
+    def press(self, pos):
+        root = self.snap[2] if self.ready() else None
+        self.down = (pos, time.monotonic(), root)
+
+    def release(self, pos):
+        if not self.down:
+            return
+        (x, y), t, root = self.down
+        self.down = None
+        x2, y2 = pos or (x, y)
+        w, h = self.size
+        if abs(x2 - x) * w / 100 + abs(y2 - y) * h / 100 > 60:
+            step = f"滑動 {x:.1f} {y:.1f} {x2:.1f} {y2:.1f}"
+        else:
+            step = describe_tap(root, x, y, w, h)
+        self.lines += [f"等待 {min(30, max(1, round(t - self.last)))}", step]
+        self.last = self.last_activity = time.monotonic()
+        self.on_step(step)
+
+    def text(self):
+        lines = list(self.lines)
+        taps = [x for x in lines if is_tap(x)]
+        if taps and "確定打卡" in taps[-1]:
+            lines += ["等待 3", "確認 打卡成功"]
+        return "\n".join(lines)
 
 
 # ---------------- 介面 ----------------
@@ -433,6 +616,7 @@ class App:
         self.busy = False
         self.was_connected = False
         self.scrcpy_proc = None
+        self.rec = None
         self.checking = False
         self.stop_evt = threading.Event()
         self.snooze = {}
@@ -476,8 +660,8 @@ class App:
         nb.add(t1, text=" 時間設定 ")
         self.vars = {}
         self.plan_labels = {}
-        rows = [("上班打卡時間", "in_from", "in_to"),
-                ("下班打卡時間", "out_from", "out_to")]
+        rows = [("上班打卡提醒區間", "in_from", "in_to"),
+                ("下班打卡提醒區間", "out_from", "out_to")]
         for r, (label, k1, k2) in enumerate(rows):
             tk.Label(t1, text=label).grid(row=r, column=0, sticky="w", padx=10, pady=10)
             for c, k in ((1, k1), (3, k2)):
@@ -488,7 +672,7 @@ class App:
             lab = tk.Label(t1, text="", fg="#1a5fb4", font=("Microsoft JhengHei UI", 13, "bold"))
             lab.grid(row=r, column=4, sticky="w", padx=(16, 0))
             self.plan_labels[k1[:-5] if k1.endswith("_from") else k1] = lab
-        tk.Label(t1, text="　每天會在區間內隨機挑一分鐘自動打卡（手機要插著）",
+        tk.Label(t1, text="　設定區間，提醒上下班連接手機打卡",
                  fg="gray", font=("Microsoft JhengHei UI", 11)).grid(
             row=2, column=0, columnspan=4, sticky="w", padx=10)
 
@@ -506,15 +690,26 @@ class App:
 
         t2 = tk.Frame(nb)
         nb.add(t2, text=" 打卡步驟 ")
-        tk.Label(t2, text="公司 LINE 帳號 ID（預設 @tylin-hrm）").pack(anchor="w", padx=8, pady=(8, 0))
+        tk.Label(t2, text="公司 LINE 帳號 ID").pack(anchor="w", padx=8, pady=(8, 0))
         self.vars["account_id"] = tk.StringVar(value=self.cfg["account_id"])
         tk.Entry(t2, textvariable=self.vars["account_id"]).pack(fill="x", padx=8)
-        tk.Label(t2, text="打卡步驟（上下班共用，一行一個）", fg="gray").pack(anchor="w", padx=8, pady=(8, 0))
-        tk.Label(t2, text="開啟 / 選單 1 1 / 按鈕文字 / 等待 2 / 等到 文字 / 確認 文字 / 座標 50 90",
-                 fg="gray", font=("Microsoft JhengHei UI", 10)).pack(anchor="w", padx=8)
+        sf = tk.Frame(t2)
+        sf.pack(fill="x", padx=8, pady=(10, 0))
+        tk.Label(sf, text="打卡步驟").pack(side="left")
+        root.option_add("*TCombobox*Listbox.font", big)
+        self.set_box = ttk.Combobox(sf, state="readonly", font=big, width=18)
+        self.set_box.pack(side="left", padx=8)
+        self.set_box.bind("<<ComboboxSelected>>", lambda e: self.switch_set(self.set_box.get()))
+        tk.Button(sf, text="另存新組", command=self.add_set).pack(side="left", padx=2)
+        tk.Button(sf, text="刪除", command=self.delete_set).pack(side="left", padx=2)
+        self.rec_btn = tk.Button(sf, text="● 錄製點擊", bg="#f8d0d0", command=self.toggle_record)
+        self.rec_btn.pack(side="right")
+        self.steps_hint = tk.Label(t2, text=STEPS_HINT, fg="gray", font=("Microsoft JhengHei UI", 10))
+        self.steps_hint.pack(anchor="w", padx=8, pady=(4, 0))
         self.steps = tk.Text(t2, height=10)
         self.steps.insert("1.0", self.cfg["steps"])
         self.steps.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        self.refresh_sets()
 
         t4 = tk.Frame(nb)
         nb.add(t4, text=" 教學 ")
@@ -550,7 +745,7 @@ class App:
         self.hw_keyboard = tk.BooleanVar(value=self.cfg.get("hw_keyboard", True))
         tk.Checkbutton(t3, text="用電腦鍵盤打字（手機螢幕小鍵盤不會跳出來，重開 scrcpy 才生效）",
                        variable=self.hw_keyboard).pack(anchor="w", padx=8, pady=(6, 0))
-        tk.Button(t3, text="手動開啟 scrcpy", command=self.start_scrcpy).pack(anchor="w", padx=8, pady=(6, 0))
+        tk.Button(t3, text="手動開啟 scrcpy", command=lambda: self.start_scrcpy(manual=True)).pack(anchor="w", padx=8, pady=(6, 0))
         tk.Button(t3, text="設為開機自動執行", command=self.autostart).pack(anchor="w", padx=8, pady=12)
 
         tk.Button(root, text="儲存設定", bg="#cfe3ff", command=self.save).pack(pady=4)
@@ -632,9 +827,150 @@ class App:
         self.cfg["days"] = [v.get() for v in self.day_vars]
         self.cfg["auto_scrcpy"] = self.auto_scrcpy.get()
         self.cfg["hw_keyboard"] = self.hw_keyboard.get()
-        self.cfg["steps"] = self.steps.get("1.0", "end").strip()
+        if not self.rec:                           # 錄製中編輯框是半成品，不存
+            self.keep_steps()
+        # 改了區間，已經挑好的預定時間不在新區間內就重挑
+        today = datetime.now().strftime("%Y-%m-%d")
+        for kind in ("in", "out"):
+            a, b = self.cfg[kind + "_from"], self.cfg[kind + "_to"]
+            t = self.cfg["state"].get(kind + "_target", "")
+            if t[:10] == today and not a <= t[11:] < b:
+                self.cfg["state"][kind + "_target"] = f"{today} {self.rand_time(a, b)}"
         save_cfg(self.cfg)
         self.log("設定已儲存")
+
+    # ----- 多組步驟 -----
+    def refresh_sets(self):
+        self.set_box["values"] = list(self.cfg["step_sets"])
+        self.set_box.set(self.cfg["step_current"])
+        self.steps.delete("1.0", "end")
+        self.steps.insert("1.0", self.cfg["steps"])
+
+    def keep_steps(self):
+        """把編輯框的內容存回目前這一組"""
+        text = self.steps.get("1.0", "end").strip()
+        self.cfg["steps"] = self.cfg["step_sets"][self.cfg["step_current"]] = text
+
+    def switch_set(self, name):
+        self.set_box.selection_clear()
+        if self.busy or self.rec:
+            self.set_box.set(self.cfg["step_current"])
+            self.log("打卡或錄製進行中，不能切換步驟")
+            return
+        self.keep_steps()
+        self.use_set(name, self.cfg["step_sets"][name])
+
+    def use_set(self, name, text):
+        self.cfg["step_sets"][name] = self.cfg["steps"] = text
+        self.cfg["step_current"] = name
+        save_cfg(self.cfg)
+        self.refresh_sets()
+        self.log(f"打卡步驟使用「{name}」")
+
+    def add_set(self):
+        if self.busy or self.rec:
+            return
+        name = (simpledialog.askstring("另存新組", "這組步驟的名稱：", parent=self.root) or "").strip()
+        if not name:
+            return
+        if name in self.cfg["step_sets"]:
+            messagebox.showerror("名稱重複", f"已經有「{name}」這一組了")
+            return
+        self.use_set(name, self.steps.get("1.0", "end").strip())
+
+    def delete_set(self):
+        if self.busy or self.rec:
+            return
+        name = self.cfg["step_current"]
+        if len(self.cfg["step_sets"]) == 1:
+            self.log("只剩一組步驟，不能刪除")
+            return
+        if messagebox.askyesno("刪除步驟", f"確定刪除「{name}」？"):
+            del self.cfg["step_sets"][name]
+            first = next(iter(self.cfg["step_sets"]))
+            self.use_set(first, self.cfg["step_sets"][first])
+
+    # ----- 錄製 -----
+    def toggle_record(self):
+        if self.rec:
+            self.finish_record()
+            return
+        if os.name != "nt" or self.busy:
+            self.log("打卡進行中，稍後再錄製")
+            return
+        self.keep_steps()
+        self.cfg["account_id"] = self.vars["account_id"].get().strip()
+        phone = Phone(self.cfg["adb_path"], self.log)
+        try:
+            if not phone.connected():
+                self.log("手機沒有連接，不能錄製")
+                return
+            size = phone.screen_size()
+            mouse = ScrcpyMouse(*size)
+        except Exception as e:
+            self.log(f"無法開始錄製：{e}")
+            return
+        if not mouse.window():
+            self.log("找不到 scrcpy 視窗，請先開啟 scrcpy（其他 → 手動開啟 scrcpy）")
+            return
+        self.begin_record(phone, size, mouse)
+
+    def begin_record(self, phone, size, mouse):
+        def on_step(step):
+            self.steps.insert("end", "\n" + "\n".join(self.rec.lines[-2:]))
+            self.steps.see("end")
+            self.log(f"  錄到：{step}")
+        self.rec = rec = Recorder(phone, size, on_step)
+        self.rec_btn.config(text="■ 停止錄製", bg="#ff9a9a")
+        self.steps.delete("1.0", "end")
+        self.steps.insert("1.0", "開啟")
+        self.log("● 開始錄製。點擊會真的生效，點到「確定打卡」就是真的打卡")
+
+        def start():
+            try:
+                phone.run_steps("開啟", self.cfg["account_id"])
+            except Exception as e:
+                self.log(f"打開聊天室失敗：{e}")
+            rec.last = time.monotonic()
+            rec.read_loop()
+        threading.Thread(target=start, daemon=True).start()
+        self.poll_record(rec, mouse, mouse.pressed())
+
+    def poll_record(self, rec, mouse, was_down):
+        if self.rec is not rec:
+            return
+        down = mouse.pressed()
+        if down and not was_down:
+            pos = mouse.pos()
+            if pos:
+                rec.press(pos)
+        elif was_down and not down:
+            rec.release(mouse.pos())
+        self.steps_hint.config(
+            text="● 錄製中：畫面讀好了，請點下一步" if rec.ready() else "● 錄製中：正在讀取畫面，請稍等…",
+            fg="#1a7f1a" if rec.ready() else "#b00020")
+        if time.monotonic() - rec.last_activity > 180:
+            self.log("3 分鐘沒有點擊，自動停止錄製")
+            self.finish_record()
+            return
+        self.root.after(15, lambda: self.poll_record(rec, mouse, down))
+
+    def finish_record(self):
+        rec, self.rec = self.rec, None
+        rec.stop.set()
+        self.rec_btn.config(text="● 錄製點擊", bg="#f8d0d0")
+        self.steps_hint.config(text=STEPS_HINT, fg="gray")
+        if len(rec.lines) == 1:
+            self.refresh_sets()
+            self.log("沒有錄到點擊，步驟維持原樣")
+            return
+        base = name = f"錄製 {datetime.now():%m-%d %H%M}"
+        n = 2
+        while name in self.cfg["step_sets"]:
+            name, n = f"{base} ({n})", n + 1
+        self.use_set(name, rec.text())
+        if "確認" not in rec.text():
+            self.log("⚠ 這組沒有「確認 打卡成功」，程式無法判斷有沒有打成功，請自己加在最後一行")
 
     def autostart(self):
         startup = os.path.join(os.environ["APPDATA"],
@@ -682,12 +1018,6 @@ class App:
                 self.log(f"錯誤：{e}")
             finally:
                 self.checking = False
-        self.stop_evt = threading.Event()
-        self.snooze = {}
-        self.lock_warned = False
-        self.lock_win = None
-        self.offline_count = 0
-        self.warn_win = None
         self.root.after(0, done)
 
     def check_lock(self, conn, locked):
@@ -840,7 +1170,7 @@ class App:
             self.start_scrcpy()
         self.was_connected = conn
 
-        if not conn or not workday or self.busy:
+        if not conn or not workday or self.busy or self.rec:
             return
 
         if not done_in:
@@ -854,8 +1184,8 @@ class App:
         elif not done_out and hm >= st["out_target"][11:]:
             self.punch("out")
 
-    def start_scrcpy(self):
-        if not self.cfg.get("auto_scrcpy", True):
+    def start_scrcpy(self, manual=False):
+        if not manual and not self.cfg.get("auto_scrcpy", True):
             return
         if self.scrcpy_proc and self.scrcpy_proc.poll() is None:
             return
@@ -938,6 +1268,9 @@ class App:
     def punch(self, kind, manual=False):
         if self.busy:
             return
+        if self.rec:
+            self.log("錄製進行中，請先停止錄製再打卡")
+            return
         self.busy = True
         self.stop_evt.clear()
         name = "上班" if kind == "in" else "下班"
@@ -983,8 +1316,8 @@ class App:
                 except Exception:
                     pass
                 self.write_log(f"[系統狀態] ❌ {name}打卡失敗！({datetime.now():%Y/%m/%d %H:%M}) {e}")
-                self.root.after(0, lambda: self.alert(
-                    f"❌ {name}打卡失敗", f"{e}\n請直接在手機上打卡"))
+                reason = f"{e}\n請直接在手機上打卡"
+                self.root.after(0, lambda: self.alert(f"❌ {name}打卡失敗", reason))
             finally:
                 self.busy = False
 
@@ -1049,7 +1382,6 @@ class App:
         self.warn_win = None
 
     def snooze_warn(self, kind, win):
-        from datetime import timedelta
         self.snooze[kind] = datetime.now() + timedelta(minutes=5)
         self.log("  5 分鐘後再提醒")
         self.close_warn(win)

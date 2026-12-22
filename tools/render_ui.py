@@ -1,8 +1,9 @@
 import os, sys, shutil, subprocess, tempfile, runpy
 src, out = sys.argv[1], sys.argv[2]
+TAB = int(sys.argv[3]) if len(sys.argv) > 3 else 0
 d = tempfile.mkdtemp()
 shutil.copy(src, os.path.join(d, "line_punch.pyw"))
-shutil.copytree(os.path.join(os.path.dirname(src), "assets"), os.path.join(d, "assets"))
+shutil.copytree(os.path.join(os.path.dirname(os.path.abspath(src)), "assets"), os.path.join(d, "assets"))
 os.startfile = lambda *a: None
 import tkinter as tk
 _orig = tk.Tk.__init__
@@ -20,6 +21,9 @@ def init(self, *a, **k):
             elif isinstance(c, tk.Text) and str(c.cget("state")) == "disabled":
                 c.config(state="normal"); c.delete("1.0", "end")
                 c.insert("end", "08:00:00 程式啟動，重新啟動 adb…\n"); c.config(state="disabled")
+        for c in walk(self):                       # 第 3 個參數：要截第幾個分頁
+            if c.winfo_class() == "TNotebook":
+                c.select(TAB)
         self.update()
         x, y, w, h = self.winfo_rootx(), self.winfo_rooty(), self.winfo_width(), self.winfo_height()
         subprocess.run(["import", "-window", "root", "-crop", f"{w}x{h}+{x}+{y}", out])
