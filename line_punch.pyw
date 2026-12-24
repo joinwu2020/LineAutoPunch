@@ -8,6 +8,7 @@ LINE 自動打卡小幫手
 需要：Python 3.9+、scrcpy 資料夾裡的 adb.exe（不需另外安裝套件）
 """
 import json
+import math
 import os
 import random
 import re
@@ -24,7 +25,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-APP_VERSION = "1.0.6"   # 改這裡就會發布新版本
+APP_VERSION = "1.0.7"   # 改這裡就會發布新版本
 APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
 CFG_PATH = os.path.join(APP_DIR, "line_punch_config.json")
 
@@ -59,7 +60,10 @@ DEFAULT_CFG = {
     "days": [True, True, True, True, True, False, False],   # 週一～週日
     "steps": "開啟\n等待 2\n選單 1 1\n等待 5\n考勤打卡\n等待 15\n確定打卡\n等待 3\n確認 打卡成功",
     "wifi": False,                 # 插 USB 時自動開啟 WiFi 連線，之後可以改插充電器
+    "wifi_ip": "",                 # 自訂手機 IP；空白 = 插 USB 時自動偵測
+    "wifi_port": "5555",           # WiFi 偵錯的連接埠
     "wifi_addr": "",               # 上次成功的 WiFi 位址，例如 192.168.1.50:5555
+    "office": "",                  # 公司位置「緯度,經度」，用來比對定位是否正常
     "chat_cmd": "/自動打卡",        # 在公司聊天室送出這串字就開始打卡；空白 = 關閉
     "step_sets": {},               # 多組打卡步驟 {名稱: 步驟}
     "step_current": "預設步驟",     # 目前使用的那一組
@@ -179,6 +183,60 @@ def match_text(root, text):
     return exact or partial
 
 
+def parse_location(dump, uptime):
+    """從 dumpsys location 找出最新的一筆定位：{lat, lon, acc 公尺, age 秒, mock}"""
+    best = None
+    for line in dump.splitlines():
+        if "coarse" in line.lower():
+            continue                               # 故意模糊化的位置不用
+        for m in re.finditer(r"Location\[(\w+) (-?\d+\.\d+),(-?\d+\.\d+)([^\]]*)", line):
+            et = re.search(r"\bet=\+?((?:\d+(?:ms|[dhms]))+)", m.group(4))
+            if not et:
+                continue
+            unit = {"d": 86400, "h": 3600, "m": 60, "s": 1, "ms": 0.001}
+            at = sum(int(n) * unit[u] for n, u in re.findall(r"(\d+)(ms|[dhms])", et.group(1)))
+            acc = re.search(r"\bhAcc=([\d.]+)", m.group(4))
+            acc = float(acc.group(1)) if acc else 9999.0
+            key = (round(at), -acc)
+            if best is None or key > best[0]:
+                best = (key, {"lat": float(m.group(2)), "lon": float(m.group(3)), "acc": acc,
+                              "age": max(0, uptime - at), "mock": bool(re.search(r"\bmock\b", m.group(4)))})
+    return best and best[1]
+
+
+def distance_m(a, b, c, d):
+    """兩個經緯度之間的距離（公尺）"""
+    a, b, c, d = map(math.radians, (a, b, c, d))
+    h = math.sin((c - a) / 2) ** 2 + math.cos(a) * math.cos(c) * math.sin((d - b) / 2) ** 2
+    return 12742000 * math.asin(math.sqrt(h))
+
+
+def judge_location(on, allowed, loc, office):
+    """回傳 (是否正常, 說明)"""
+    if not on:
+        return False, "手機的定位沒有開啟"
+    if allowed is False:
+        return False, "LINE 沒有定位權限（手機設定 → 應用程式 → LINE → 權限 → 位置）"
+    if not loc:
+        return False, "讀不到手機的座標，請打開 Google 地圖定位一次再檢查"
+    age = loc["age"]
+    ago = "剛剛" if age < 60 else f"{age / 60:.0f} 分鐘前" if age < 3600 else f"{age / 3600:.0f} 小時前"
+    text = f"{loc['lat']:.5f}, {loc['lon']:.5f}　誤差 {loc['acc']:.0f} 公尺　{ago}"
+    bad = []
+    if loc["mock"]:
+        bad.append("這是模擬位置")
+    if age > 1800:
+        bad.append("座標太舊")
+    if loc["acc"] > 200:
+        bad.append("誤差太大")
+    if office:
+        d = distance_m(loc["lat"], loc["lon"], *office)
+        text += f"　離公司 {d:.0f} 公尺" if d < 1000 else f"　離公司 {d / 1000:.1f} 公里"
+        if d > 300 + loc["acc"]:
+            bad.append("不在公司附近")
+    return not bad, text + ("　→ " + "、".join(bad) if bad else "")
+
+
 def find_command(root, cmd):
     def by_id(node, name):
         return [n for n in node.iter("node") if (n.get("resource-id") or "").endswith("/" + name)]
@@ -273,26 +331,46 @@ class Phone:
     def usb_serial(self):
         return next((d for d, st in self.devices().items() if st == "device" and ":" not in d), "")
 
-    def enable_wifi(self, usb):
-        """手機插著 USB 時開啟 WiFi 偵錯並連上，回傳 WiFi 位址"""
-        out = self.run("-s", usb, "shell", "ip -o -4 addr show wlan0")
-        m = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", out)
-        if not m:
-            raise RuntimeError("手機沒有連 WiFi")
-        addr = m.group(1) + ":5555"
-        if self.run("-s", usb, "shell", "getprop service.adb.tcp.port").strip() != "5555":
-            self.run("-s", usb, "tcpip", "5555")            # 會讓 USB 連線短暫中斷
-            self.sleep(2)
-        for _ in range(4):
+    def try_connect(self, addr, times=1):
+        """連到 WiFi 位址，成功就改用這台"""
+        for i in range(times):
+            if i:
+                self.sleep(1.5)
             try:
                 self.run("connect", addr, timeout=6)
             except subprocess.TimeoutExpired:
                 pass
             if self.devices().get(addr) == "device":
                 Phone.serial = addr
-                return addr
-            self.sleep(1.5)
+                return True
+        return False
+
+    def enable_wifi(self, usb, ip="", port="5555"):
+        """手機插著 USB 時開啟 WiFi 偵錯並連上，回傳 WiFi 位址"""
+        out = self.run("-s", usb, "shell", "ip -o -4 addr show wlan0")
+        m = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", out)
+        if not m:
+            raise RuntimeError("手機沒有連 WiFi")
+        if ip and ip != m.group(1):
+            raise RuntimeError(f"設定的 IP 是 {ip}，但手機現在是 {m.group(1)}，請修改或清空")
+        addr = f"{m.group(1)}:{port}"
+        if self.run("-s", usb, "shell", "getprop service.adb.tcp.port").strip() != port:
+            self.run("-s", usb, "tcpip", port)              # 會讓 USB 連線短暫中斷
+            self.sleep(2)
+        if self.try_connect(addr, 4):
+            return addr
         raise RuntimeError("電腦連不到手機，兩邊要在同一個網路，公司 WiFi 也可能擋裝置互連")
+
+    def change_wifi(self, old, new):
+        """換到新的 IP 或連接埠；只有連接埠不同時，透過舊連線叫手機換埠"""
+        ok = self.try_connect(new)
+        if not ok and old and old.split(":")[0] == new.split(":")[0] and self.devices().get(old) == "device":
+            self.run("-s", old, "tcpip", new.split(":")[1])
+            self.sleep(2)
+            ok = self.try_connect(new, 4)
+        if ok and old and old != new:
+            self.run("disconnect", old, timeout=6)
+        return ok
 
     def disable_wifi(self, addr):
         """切回只用 USB，關掉手機上的網路偵錯"""
@@ -367,6 +445,15 @@ class Phone:
                 if len(m) == 4:
                     return tuple(map(int, m))
         return None
+
+    def location(self):
+        """(定位有沒有開, LINE 有沒有權限, 最新座標)，只讀取不修改"""
+        on = self.run("shell", "settings get secure location_mode").strip() != "0"
+        perm = re.findall(r"ACCESS_(?:FINE|COARSE)_LOCATION: granted=(\w+)",
+                          self.run("shell", "dumpsys", "package", "jp.naver.line.android"))
+        up = re.match(r"[\d.]+", self.run("shell", "cat /proc/uptime"))
+        loc = parse_location(self.run("shell", "dumpsys", "location"), float(up.group())) if up else None
+        return on, ("true" in perm) if perm else None, loc
 
     def sent_command(self, cmd):
         """官方帳號聊天室裡，自己最後一次送出的指令：
@@ -840,6 +927,13 @@ class App:
         self.wifi = tk.BooleanVar(value=self.cfg.get("wifi", False))
         tk.Checkbutton(t3, text="插 USB 時自動開啟 WiFi 連線（之後可拔掉，改插一般充電器）",
                        variable=self.wifi).pack(anchor="w", padx=8, pady=(6, 0))
+        nf = tk.Frame(t3)
+        nf.pack(anchor="w", padx=(36, 8), pady=(2, 0))
+        for key, label, width in (("wifi_ip", "手機 IP", 15), ("wifi_port", "連接埠", 6)):
+            tk.Label(nf, text=label).pack(side="left")
+            self.vars[key] = tk.StringVar(value=self.cfg.get(key, ""))
+            tk.Entry(nf, textvariable=self.vars[key], width=width, justify="center").pack(side="left", padx=(6, 12))
+        tk.Label(nf, text="IP 空白＝自動偵測", fg="gray").pack(side="left")
         hf = tk.Frame(t3)
         hf.pack(anchor="w", padx=8, pady=(6, 0))
         tk.Label(hf, text="scrcpy 視窗高度").pack(side="left")
@@ -855,8 +949,16 @@ class App:
         self.vars["chat_cmd"] = tk.StringVar(value=self.cfg.get("chat_cmd", ""))
         tk.Entry(cf, textvariable=self.vars["chat_cmd"], width=12).pack(side="left", padx=6)
         tk.Label(cf, text="在公司聊天室送出這串字就打卡（空白＝關閉）", fg="gray").pack(side="left")
-        tk.Button(t3, text="手動開啟 scrcpy", command=lambda: self.start_scrcpy(manual=True)).pack(anchor="w", padx=8, pady=(6, 0))
-        tk.Button(t3, text="設為開機自動執行", command=self.autostart).pack(anchor="w", padx=8, pady=12)
+        bf3 = tk.Frame(t3)
+        bf3.pack(anchor="w", padx=8, pady=(8, 0))
+        for text, cmd in (("手動開啟 scrcpy", lambda: self.start_scrcpy(manual=True)),
+                          ("設為開機自動執行", self.autostart),
+                          ("檢查定位", self.check_location),
+                          ("設為公司位置", lambda: self.check_location(remember=True))):
+            tk.Button(bf3, text=text, command=cmd).pack(side="left", padx=(0, 8))
+        self.loc_label = tk.Label(t3, text="檢查定位：看手機座標正不正常；在公司時按「設為公司位置」可以比對距離",
+                                  fg="gray", justify="left", wraplength=660, font=("Microsoft JhengHei UI", 11))
+        self.loc_label.pack(anchor="w", padx=8, pady=(6, 0))
 
         tk.Button(root, text="儲存設定", bg="#cfe3ff", command=self.save).pack(pady=4)
 
@@ -933,14 +1035,41 @@ class App:
                 return
         if not self.vars["scrcpy_height"].get().strip().isdigit():
             self.vars["scrcpy_height"].set("720")
+        ip, port = self.vars["wifi_ip"].get().strip(), self.vars["wifi_port"].get().strip() or "5555"
+        self.vars["wifi_port"].set(port)
+        if ip and not (re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", ip) and all(int(x) <= 255 for x in ip.split("."))):
+            messagebox.showerror("格式錯誤", "手機 IP 要寫成 192.168.1.50 這種格式，或留空自動偵測")
+            return
+        if not (re.fullmatch(r"\d{1,5}", port) and 1024 <= int(port) <= 65535):
+            messagebox.showerror("格式錯誤", "連接埠要填 1024 到 65535 之間的數字，一般用 5555")
+            return
+        if (self.busy or self.rec) and (ip, port) != (self.cfg["wifi_ip"], self.cfg["wifi_port"]):
+            messagebox.showinfo("稍後再改", "打卡或錄製進行中，請結束後再改 WiFi 的 IP 和連接埠")
+            return
         for k, v in self.vars.items():
             self.cfg[k] = v.get().strip()
         self.cfg["days"] = [v.get() for v in self.day_vars]
         self.cfg["auto_scrcpy"] = self.auto_scrcpy.get()
         self.cfg["hw_keyboard"] = self.hw_keyboard.get()
         was, self.cfg["wifi"] = self.cfg.get("wifi"), self.wifi.get()
-        if self.cfg["wifi"] and not was:
-            self.wifi_tried = False
+        if self.cfg["wifi"]:
+            old = self.cfg["wifi_addr"]
+            host = ip or old.split(":")[0]              # 都沒有就等插 USB 時自動偵測
+            new = f"{host}:{port}" if host else ""
+            if not was or new != old:
+                self.wifi_tried = False
+            if new and (not was or new != old):
+                self.cfg["wifi_addr"] = new
+                self.log(f"正在用 WiFi 連線 {new}…")
+
+                def switch():
+                    try:
+                        ok = Phone(self.cfg["adb_path"], self.log).change_wifi(old, new)
+                    except Exception:
+                        ok = False
+                    self.log(f"✔ WiFi 已連線（{new}）" if ok else
+                             f"⚠ 連不到 {new}。手機重開機後或第一次使用，要插一次 USB")
+                threading.Thread(target=switch, daemon=True).start()
         elif was and not self.cfg["wifi"] and self.cfg["wifi_addr"]:
             addr, self.cfg["wifi_addr"] = self.cfg["wifi_addr"], ""
 
@@ -1158,7 +1287,7 @@ class App:
         self.wifi_tried = True
         self.log("正在開啟 WiFi 連線…")
         try:
-            addr = phone.enable_wifi(usb)
+            addr = phone.enable_wifi(usb, self.cfg.get("wifi_ip", ""), self.cfg.get("wifi_port") or "5555")
         except Exception as e:
             self.log(f"⚠ WiFi 連線失敗，繼續用 USB：{e}")
             phone.connected()
@@ -1246,6 +1375,38 @@ class App:
         if me:
             u32.SetForegroundWindow(me)         # 焦點還給打卡小幫手
         self.log("📴 已關閉手機螢幕（scrcpy 照常運作）")
+
+    def office(self):
+        m = re.fullmatch(r"(-?[\d.]+),(-?[\d.]+)", self.cfg.get("office", ""))
+        return (float(m.group(1)), float(m.group(2))) if m else None
+
+    def check_location(self, remember=False):
+        """檢查手機定位；remember=True 時把目前座標記成公司位置"""
+        def show(text, color):
+            self.root.after(0, lambda: self.loc_label.config(text=text, fg=color))
+
+        def work():
+            try:
+                phone = Phone(self.cfg["adb_path"], self.log)
+                if not self.was_connected:
+                    show("手機沒有連接", "#b00020")
+                    return
+                on, allowed, loc = phone.location()
+                if remember:
+                    good, text = judge_location(on, allowed, loc, None)
+                    if not good:                       # 座標有問題時不能拿來當基準
+                        show("沒有儲存：" + text, "#b00020")
+                        return
+                    self.cfg["office"] = f"{loc['lat']:.6f},{loc['lon']:.6f}"
+                    save_cfg(self.cfg)
+                    self.log("已記住公司位置")
+                good, text = judge_location(on, allowed, loc, self.office())
+                show(("✔ " if good else "⚠ ") + text, "#1a7f1a" if good else "#b00020")
+                self.log(("✔ 定位正常：" if good else "⚠ 定位：") + text)
+            except Exception as e:
+                show(f"檢查失敗：{e}", "#b00020")
+        self.loc_label.config(text="檢查中…", fg="gray")
+        threading.Thread(target=work, daemon=True).start()
 
     def watch_command(self):
         """在公司聊天室送出指令就開始打卡。
@@ -1481,6 +1642,13 @@ class App:
                     time.sleep(1.5)
                     if phone.locked():
                         raise RuntimeError("手機在鎖定畫面，無法自動解鎖（請保持 scrcpy 開著，或先解鎖手機）")
+                try:                                   # 先看定位狀況，只提示、不阻擋打卡
+                    good, text = judge_location(*phone.location(), self.office())
+                    self.log(("  定位正常：" if good else "  ⚠ 定位：") + text)
+                except Stopped:
+                    raise
+                except Exception:
+                    pass
                 for attempt in range(1, 4):
                     try:
                         phone.run_steps(self.cfg["steps"], self.cfg["account_id"])
