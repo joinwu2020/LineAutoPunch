@@ -24,7 +24,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-APP_VERSION = "1.0.5"   # 改這裡就會發布新版本
+APP_VERSION = "1.0.6"   # 改這裡就會發布新版本
 APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
 CFG_PATH = os.path.join(APP_DIR, "line_punch_config.json")
 
@@ -60,6 +60,7 @@ DEFAULT_CFG = {
     "steps": "開啟\n等待 2\n選單 1 1\n等待 5\n考勤打卡\n等待 15\n確定打卡\n等待 3\n確認 打卡成功",
     "wifi": False,                 # 插 USB 時自動開啟 WiFi 連線，之後可以改插充電器
     "wifi_addr": "",               # 上次成功的 WiFi 位址，例如 192.168.1.50:5555
+    "chat_cmd": "/自動打卡",        # 在公司聊天室送出這串字就開始打卡；空白 = 關閉
     "step_sets": {},               # 多組打卡步驟 {名稱: 步驟}
     "step_current": "預設步驟",     # 目前使用的那一組
     "state": {"in": "", "out": "", "in_target": "", "out_target": ""},
@@ -176,6 +177,35 @@ def match_text(root, text):
             if not partial or pt[1] > partial[1]:
                 partial = pt
     return exact or partial
+
+
+def find_command(root, cmd):
+    def by_id(node, name):
+        return [n for n in node.iter("node") if (n.get("resource-id") or "").endswith("/" + name)]
+
+    if not by_id(root, "chat_ui_header_official_account_icon"):
+        return None                                # 只認官方帳號，朋友聊天室不算
+    found = None
+    for row in by_id(root, "chat_ui_row_contentview_container"):
+        texts = [(n.get("text") or "").strip() for n in by_id(row, "chat_ui_message_text")]
+        if cmd in texts and by_id(row, "chat_ui_linear_layout_meta_data"):   # 這個只有自己送出的訊息才有
+            times = by_id(row, "chat_ui_row_timestamp")
+            found = (times[0].get("text") or "").strip() if times else ""
+    return found
+
+
+def just_now(label, now):
+    """LINE 訊息時間（上午8:03、20:03、8:03 AM）是不是剛剛兩分鐘內"""
+    m = re.search(r"(\d{1,2}):(\d{2})", label)
+    if not m:
+        return False
+    h = int(m.group(1))
+    if re.search(r"下午|PM", label, re.I):
+        h = h % 12 + 12
+    elif re.search(r"上午|AM", label, re.I):
+        h %= 12
+    diff = now.hour * 60 + now.minute - h * 60 - int(m.group(2))
+    return -1 <= diff <= 2
 
 
 def is_recent(label, since):
@@ -337,6 +367,19 @@ class Phone:
                 if len(m) == 4:
                     return tuple(map(int, m))
         return None
+
+    def sent_command(self, cmd):
+        """官方帳號聊天室裡，自己最後一次送出的指令：
+        None = 沒有；"" = 還沒送達（沒有時間）；"上午8:03" = 已送出"""
+        if "jp.naver.line.android" not in self.run("shell", "dumpsys window | grep mCurrentFocus"):
+            return None
+        root = self.dump()
+        return None if root is None else find_command(root, cmd)
+
+    def idle_ms(self):
+        """手機多久沒有人操作（觸控、鍵盤、scrcpy 都算操作）；查不到回傳 None"""
+        ages = re.findall(r"\bage=(\d+)ms", self.run("shell", "dumpsys", "input"))
+        return min(map(int, ages)) if ages else None
 
     def keyboard_shown(self):
         out = self.run("shell", "dumpsys", "input_method")
@@ -806,6 +849,12 @@ class App:
         self.hw_keyboard = tk.BooleanVar(value=self.cfg.get("hw_keyboard", True))
         tk.Checkbutton(t3, text="用電腦鍵盤打字（手機螢幕小鍵盤不會跳出來，重開 scrcpy 才生效）",
                        variable=self.hw_keyboard).pack(anchor="w", padx=8, pady=(6, 0))
+        cf = tk.Frame(t3)
+        cf.pack(anchor="w", padx=8, pady=(6, 0))
+        tk.Label(cf, text="打卡指令").pack(side="left")
+        self.vars["chat_cmd"] = tk.StringVar(value=self.cfg.get("chat_cmd", ""))
+        tk.Entry(cf, textvariable=self.vars["chat_cmd"], width=12).pack(side="left", padx=6)
+        tk.Label(cf, text="在公司聊天室送出這串字就打卡（空白＝關閉）", fg="gray").pack(side="left")
         tk.Button(t3, text="手動開啟 scrcpy", command=lambda: self.start_scrcpy(manual=True)).pack(anchor="w", padx=8, pady=(6, 0))
         tk.Button(t3, text="設為開機自動執行", command=self.autostart).pack(anchor="w", padx=8, pady=12)
 
@@ -826,6 +875,7 @@ class App:
             Phone(self.cfg["adb_path"], self.log).restart_server()
             self.root.after(0, self.tick)
         threading.Thread(target=first, daemon=True).start()
+        threading.Thread(target=self.watch_command, daemon=True).start()
 
     # ----- 小工具 -----
     def log(self, msg):
@@ -1197,6 +1247,42 @@ class App:
             u32.SetForegroundWindow(me)         # 焦點還給打卡小幫手
         self.log("📴 已關閉手機螢幕（scrcpy 照常運作）")
 
+    def watch_command(self):
+        """在公司聊天室送出指令就開始打卡。
+        訊息要有送出時間（代表手機網路正常），而且剛剛真的有人在操作這支手機"""
+        pending = None
+        while True:
+            time.sleep(1.5)
+            cmd = self.cfg.get("chat_cmd", "").strip()
+            if not cmd or not self.was_connected or self.busy or self.rec:
+                continue
+            try:
+                phone = Phone(self.cfg["adb_path"], self.log)
+                sent = phone.sent_command(cmd)
+                now = datetime.now()
+                if sent == "":
+                    pending = pending or now
+                    if pending != True and (now - pending).total_seconds() > 10:
+                        self.log("⚠ 指令還沒送出去，請檢查手機的網路或 WiFi")
+                        pending = True
+                    continue
+                pending = None
+                key = f"{now:%Y-%m-%d} {sent}"
+                if not sent or not just_now(sent, now) or self.cfg["state"].get("cmd_done") == key \
+                        or self.busy or self.rec:
+                    continue
+                self.cfg["state"]["cmd_done"] = key       # 同一則訊息只執行一次，重開程式也一樣
+                save_cfg(self.cfg)
+                idle = phone.idle_ms()
+                if idle is None or idle > 60000:
+                    self.log(f"看到「{cmd}」，但這支手機剛才沒有人操作，不執行")
+                    continue
+                self.log(f"收到指令「{cmd}」（{sent} 已送出，網路正常）")
+                self.root.after(0, self.punch_now)
+                time.sleep(3)
+            except Exception:
+                pass                               # 手機剛好斷線，下一輪再看
+
     def scrcpy_alive(self):
         return bool(self.scrcpy_proc and self.scrcpy_proc.poll() is None)
 
@@ -1356,11 +1442,15 @@ class App:
         self.logbox.config(state="disabled")
 
     def punch_now(self):
-        """手動打卡：還沒打上班卡、而且還沒到下班時段 → 算上班；其他都算下班"""
-        today = datetime.now().strftime("%Y-%m-%d")
-        hm = datetime.now().strftime("%H:%M")
-        done_in = self.cfg["state"]["in"][:10] == today
-        kind = "in" if (not done_in and hm < self.cfg["out_from"]) else "out"
+        """手動打卡：下班區間開始後算下班；之前沒打過上班卡算上班；
+        其他（例如早上打過又再打）只打卡，不影響今天下班的自動打卡"""
+        now = datetime.now()
+        if now.strftime("%H:%M") >= self.cfg["out_from"]:
+            kind = "out"
+        elif self.cfg["state"]["in"][:10] != now.strftime("%Y-%m-%d"):
+            kind = "in"
+        else:
+            kind = "extra"
         self.punch(kind, manual=True)
 
     def stop_punch(self):
@@ -1378,7 +1468,7 @@ class App:
             return
         self.busy = True
         self.stop_evt.clear()
-        name = "上班" if kind == "in" else "下班"
+        name = {"in": "上班", "out": "下班"}.get(kind, "臨時")
 
         def work():
             phone = Phone(self.cfg["adb_path"], self.log, self.stop_evt)
@@ -1408,8 +1498,9 @@ class App:
                 time.sleep(2)
                 now = datetime.now()
                 self.write_log(f"[系統狀態] ✅ 打卡完成！({now:%Y/%m/%d %H:%M})")
-                self.cfg["state"][kind] = now.strftime("%Y-%m-%d %H:%M")
-                save_cfg(self.cfg)
+                if kind in ("in", "out"):
+                    self.cfg["state"][kind] = now.strftime("%Y-%m-%d %H:%M")
+                    save_cfg(self.cfg)
                 self.log(f"✅ {name}打卡完成 {now:%H:%M}")
             except Stopped:
                 self.log("■ 已停止打卡")
