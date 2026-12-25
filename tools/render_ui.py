@@ -20,7 +20,7 @@ def init(self, *a, **k):
                 c.withdraw()
             elif isinstance(c, tk.Text) and str(c.cget("state")) == "disabled":
                 c.config(state="normal"); c.delete("1.0", "end")
-                c.insert("end", "08:00:00 程式啟動，重新啟動 adb…\n"); c.config(state="disabled")
+                c.insert("end", "08:00:00 程式啟動\n"); c.config(state="disabled")
         for c in walk(self):                       # 第 3 個參數：要截第幾個分頁
             if c.winfo_class() == "TNotebook":
                 c.select(TAB)

@@ -25,7 +25,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-APP_VERSION = "1.0.7"   # 改這裡就會發布新版本
+APP_VERSION = "1.0.8"   # 改這裡就會發布新版本
 APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
 CFG_PATH = os.path.join(APP_DIR, "line_punch_config.json")
 
@@ -63,6 +63,7 @@ DEFAULT_CFG = {
     "wifi_ip": "",                 # 自訂手機 IP；空白 = 插 USB 時自動偵測
     "wifi_port": "5555",           # WiFi 偵錯的連接埠
     "wifi_addr": "",               # 上次成功的 WiFi 位址，例如 192.168.1.50:5555
+    "phone_id": "",                # 這支手機的 USB 序號；同時插兩支時優先用它
     "office": "",                  # 公司位置「緯度,經度」，用來比對定位是否正常
     "chat_cmd": "/自動打卡",        # 在公司聊天室送出這串字就開始打卡；空白 = 關閉
     "step_sets": {},               # 多組打卡步驟 {名稱: 步驟}
@@ -294,26 +295,53 @@ class Phone:
     serial = ""                                    # 目前操作的裝置（USB 序號或 WiFi 位址），全程式共用
     SERVER_CMDS = ("devices", "connect", "disconnect", "kill-server", "start-server", "-s")
 
+    prefer = ""                                    # 優先使用的 USB 序號
+    version_warned = False
+
     def run(self, *args, binary=False, timeout=20):
-        pick = ["-s", Phone.serial] if Phone.serial and args[0] not in self.SERVER_CMDS else []
+        pick = []
+        if args[0] not in self.SERVER_CMDS:
+            if not Phone.serial:                   # 不指定裝置的話，adb 會自己挑一台，可能點到 WSA 或模擬器
+                raise RuntimeError("手機沒有連接")
+            pick = ["-s", Phone.serial]
         r = subprocess.run([self.adb, *pick, *args], capture_output=True,
                            timeout=timeout, creationflags=NO_WIN)
+        if b"doesn't match this client" in r.stderr and not Phone.version_warned:
+            Phone.version_warned = True
+            self.log("⚠ 有其他程式用了不同版本的 adb，會互相斷線。請把它們的 adb 都指到同一個 adb.exe")
         return r.stdout if binary else r.stdout.decode("utf-8", "ignore")
 
     def devices(self):
-        """{裝置: 狀態}，WiFi 裝置的名稱是 IP:埠號"""
+        """adb 看得到的全部裝置 {名稱: 狀態}，包含 WSA、模擬器和其他程式連的"""
         out = self.run("devices", timeout=6)
         return dict(re.findall(r"^(\S+)\t(\S+)", out, re.M))
 
-    def connected(self, wifi_addr=""):
+    @staticmethod
+    def is_usb(name):
+        """USB 手機的名稱沒有冒號；IP:埠號（WSA 也是）和 emulator-5554 都不是"""
+        return ":" not in name and not name.startswith("emulator-")
+
+    def others_online(self, wifi_addr=""):
+        """有沒有別的程式正在用同一個 adb 連其他裝置（adb 沒回應時算沒有）"""
+        try:
+            on = [d for d, st in self.devices().items() if st == "device"]
+        except Exception:
+            return False
+        usb = [d for d in on if self.is_usb(d)]
+        return len(usb) > 1 or any(not self.is_usb(d) and d not in (wifi_addr, Phone.serial) for d in on)
+
+    def connected(self, wifi_addr="", pick=True):
         """True=已連接 False=沒連接 None=adb 本身卡住/出錯。順便決定要操作哪一台：
-        目前這台還在就不換；否則 WiFi 優先（拔 USB 換充電器時投影才不會斷），再來 USB"""
+        目前這台還在就不換；否則 WiFi 優先（拔 USB 換充電器時投影才不會斷），再來 USB。
+        只認 USB 手機和自己設定的 WiFi 位址，其他裝置一律不碰。pick=False：只看目前這台，不換"""
         if not self.adb or not os.path.exists(self.adb):
             return False
         try:
             devs = self.devices()
-            if wifi_addr and devs.get(wifi_addr) != "device" and Phone.serial not in \
-                    [d for d, st in devs.items() if st == "device" and ":" not in d]:
+            if not pick:
+                return devs.get(Phone.serial) == "device"
+            usb = [d for d, st in devs.items() if st == "device" and self.is_usb(d)]
+            if wifi_addr and devs.get(wifi_addr) != "device" and Phone.serial not in usb:
                 if wifi_addr in devs:                       # offline：先清掉再重連
                     self.run("disconnect", wifi_addr, timeout=6)
                 try:
@@ -323,13 +351,15 @@ class Phone:
                 devs = self.devices()
         except Exception:
             return None
-        ready = [d for d, st in devs.items() if st == "device"]
+        ready = [d for d, st in devs.items() if st == "device"
+                 and (self.is_usb(d) or d in (wifi_addr, Phone.serial))]
         if Phone.serial not in ready:
-            Phone.serial = wifi_addr if wifi_addr in ready else next(iter(ready), "")
+            Phone.serial = next((d for d in (wifi_addr, Phone.prefer) if d in ready), next(iter(ready), ""))
         return bool(ready)
 
     def usb_serial(self):
-        return next((d for d, st in self.devices().items() if st == "device" and ":" not in d), "")
+        usb = [d for d, st in self.devices().items() if st == "device" and self.is_usb(d)]
+        return Phone.prefer if Phone.prefer in usb else next(iter(usb), "")
 
     def try_connect(self, addr, times=1):
         """連到 WiFi 位址，成功就改用這台"""
@@ -380,12 +410,16 @@ class Phone:
         if Phone.serial == addr:
             Phone.serial = ""
 
-    def restart_server(self):
+    def restart_server(self, wifi_addr=""):
+        """重開 adb 會讓所有程式一起斷線；別的程式正在用就不重開。回傳有沒有重開"""
+        if self.others_online(wifi_addr):
+            return False
         for args in (("kill-server",), ("start-server",)):
             try:
                 self.run(*args, timeout=15)
             except Exception:
                 pass
+        return True
 
     def screen_size(self):
         out = self.run("shell", "wm", "size")
@@ -423,8 +457,8 @@ class Phone:
     def dump(self):
         """讀取目前畫面的內容；先刪舊檔，讀取失敗時才不會拿到上一個畫面"""
         try:
-            xml = self.run("exec-out", "rm -f /sdcard/ui.xml; uiautomator dump /sdcard/ui.xml "
-                                       ">/dev/null 2>&1; cat /sdcard/ui.xml 2>/dev/null")
+            xml = self.run("exec-out", "rm -f /sdcard/line_punch_ui.xml; uiautomator dump /sdcard/line_punch_ui.xml "
+                                       ">/dev/null 2>&1; cat /sdcard/line_punch_ui.xml 2>/dev/null")
             return ET.fromstring(xml[xml.find("<"):])
         except (ET.ParseError, subprocess.TimeoutExpired):
             return None
@@ -813,12 +847,13 @@ class App:
         self.offline_count = 0
         self.warn_win = None
         self.miss_count = 0
+        self.adb_restarted = False
         root.title(f"LINE 自動打卡小幫手 v{APP_VERSION}")
         try:
             root.iconbitmap(resource("lineauto.ico"))
         except Exception:
             pass
-        root.geometry("720x760")
+        root.geometry("720x830")
         big = ("Microsoft JhengHei UI", 13)
         root.option_add("*Font", big)
 
@@ -921,9 +956,12 @@ class App:
         f.pack(fill="x", padx=8)
         tk.Entry(f, textvariable=self.vars["adb_path"]).pack(side="left", fill="x", expand=True)
         tk.Button(f, text="選擇", command=self.pick_adb).pack(side="left", padx=4)
+        self.boot = tk.BooleanVar(value=self.boot_enabled())
+        tk.Checkbutton(t3, text="開機登入後自動執行（勾選或取消馬上生效）",
+                       variable=self.boot, command=self.set_boot).pack(anchor="w", padx=8, pady=(12, 0))
         self.auto_scrcpy = tk.BooleanVar(value=self.cfg.get("auto_scrcpy", True))
         tk.Checkbutton(t3, text="手機接上時自動開 scrcpy 投影（建議勾選，手機才不會鎖住）",
-                       variable=self.auto_scrcpy).pack(anchor="w", padx=8, pady=(12, 0))
+                       variable=self.auto_scrcpy).pack(anchor="w", padx=8, pady=(6, 0))
         self.wifi = tk.BooleanVar(value=self.cfg.get("wifi", False))
         tk.Checkbutton(t3, text="插 USB 時自動開啟 WiFi 連線（之後可拔掉，改插一般充電器）",
                        variable=self.wifi).pack(anchor="w", padx=8, pady=(6, 0))
@@ -952,7 +990,6 @@ class App:
         bf3 = tk.Frame(t3)
         bf3.pack(anchor="w", padx=8, pady=(8, 0))
         for text, cmd in (("手動開啟 scrcpy", lambda: self.start_scrcpy(manual=True)),
-                          ("設為開機自動執行", self.autostart),
                           ("檢查定位", self.check_location),
                           ("設為公司位置", lambda: self.check_location(remember=True))):
             tk.Button(bf3, text=text, command=cmd).pack(side="left", padx=(0, 8))
@@ -972,9 +1009,16 @@ class App:
         self.logbox.pack(fill="both", padx=10, pady=(2, 10))
 
         root.protocol("WM_DELETE_WINDOW", self.on_close)
-        self.log("程式啟動，重新啟動 adb…")
+        self.log("程式啟動")
+        Phone.prefer = self.cfg.get("phone_id", "")
+        old = self.boot_target()
+        if old and not self.boot.get():
+            self.log(f"⚠ 開機會執行的是另一個位置的小幫手：{old}。要改成這一個，請到「其他」重新勾選")
         def first():
-            Phone(self.cfg["adb_path"], self.log).restart_server()
+            try:                                   # 只確認 adb 有開著，不重開，才不會讓其他程式斷線
+                Phone(self.cfg["adb_path"], self.log).run("start-server", timeout=15)
+            except Exception:
+                pass
             self.root.after(0, self.tick)
         threading.Thread(target=first, daemon=True).start()
         threading.Thread(target=self.watch_command, daemon=True).start()
@@ -1225,7 +1269,10 @@ class App:
         if "確認" not in rec.text():
             self.log("⚠ 這組沒有「確認 打卡成功」，程式無法判斷有沒有打成功，請自己加在最後一行")
 
-    def autostart(self):
+    # ----- 開機自動執行（啟動資料夾裡的 bat，有這個檔就會執行）-----
+    @staticmethod
+    def boot_file():
+        """(bat 的位置, 內容)"""
         startup = os.path.join(os.environ["APPDATA"],
                                r"Microsoft\Windows\Start Menu\Programs\Startup")
         if getattr(sys, "frozen", False):      # 打包成 EXE
@@ -1233,10 +1280,37 @@ class App:
         else:
             pyw = sys.executable.replace("python.exe", "pythonw.exe")
             cmd = f'start "" "{pyw}" "{os.path.abspath(sys.argv[0])}"'
-        bat = os.path.join(startup, "LINE打卡小幫手.bat")
-        with open(bat, "w", encoding="mbcs") as f:
-            f.write(f'@echo off\ncd /d "{APP_DIR}"\n{cmd}\n')
-        messagebox.showinfo("完成", "以後開機會自動執行打卡小幫手")
+        return os.path.join(startup, "LINE打卡小幫手.bat"), f'@echo off\ncd /d "{APP_DIR}"\n{cmd}\n'
+
+    def boot_target(self):
+        """現有的開機設定會執行哪個檔案；沒設定回傳空字串"""
+        try:
+            with open(self.boot_file()[0], encoding="mbcs") as f:
+                return (re.findall(r'"([^"]*)"', f.read()) or [""])[-1]
+        except Exception:
+            return ""
+
+    def boot_enabled(self):
+        """已經設定，而且指向現在這支程式（搬過位置就算沒設定，重新勾一次即可）"""
+        try:
+            path, text = self.boot_file()
+            with open(path, encoding="mbcs") as f:
+                return f.read() == text
+        except Exception:
+            return False
+
+    def set_boot(self):
+        try:
+            path, text = self.boot_file()
+            if self.boot.get():
+                with open(path, "w", encoding="mbcs") as f:
+                    f.write(text)
+            elif os.path.exists(path):
+                os.remove(path)
+            self.log("✔ 以後開機登入會自動執行" if self.boot.get() else "已取消開機自動執行")
+        except Exception as e:
+            self.log(f"⚠ 開機自動執行設定失敗：{e}")
+        self.boot.set(self.boot_enabled())
 
     # ----- 主迴圈：每 10 秒檢查一次 -----
     def tick(self):
@@ -1250,19 +1324,28 @@ class App:
         phone = Phone(self.cfg["adb_path"], self.log)
         try:
             wifi = self.cfg.get("wifi_addr", "") if self.cfg.get("wifi") else ""
-            conn = phone.connected(wifi)
-            if self.cfg.get("wifi") and conn and not self.busy and not self.rec:
+            working = self.busy or self.rec                # 打卡或錄製中不能換裝置，也不能重開 adb
+            conn = phone.connected(wifi, pick=not working)
+            if self.cfg.get("wifi") and conn and not working:
                 self.setup_wifi(phone)
-            if conn is None or (not conn and not self.busy and self.miss_count >= 6):
-                # adb 卡住，或連續 1 分鐘偵測不到 → 重啟 adb 服務再試一次
-                if not self.scrcpy_alive():
-                    self.log("adb 沒反應，重新啟動 adb…")
-                    phone.restart_server()
-                    conn = phone.connected(wifi)
+            if conn:
+                self.miss_count, self.adb_restarted = 0, False
+                if not self.cfg.get("phone_id") and phone.is_usb(Phone.serial):
+                    self.cfg["phone_id"] = Phone.prefer = Phone.serial
+                    save_cfg(self.cfg)
+            else:
+                self.miss_count += 1
+            # adb 連續兩次沒反應，或 1 分鐘偵測不到手機 → 重開 adb 再試；手機沒接上時只試一次，不會一直重開
+            stuck = conn is None and self.miss_count >= 2
+            missing = conn is False and self.miss_count >= 6 and not self.adb_restarted
+            if (stuck or missing) and not working and not self.scrcpy_alive():
                 self.miss_count = 0
-            self.miss_count = 0 if conn else self.miss_count + 1
+                if phone.restart_server(wifi):
+                    self.adb_restarted = True
+                    self.log("adb 沒反應，已重新啟動 adb" if stuck else "偵測不到手機，已重新啟動 adb 再找一次")
+                    conn = phone.connected(wifi)
             # None = 不確定（沒接上或正在打卡），不拿來判斷
-            locked = phone.locked() if (conn and not self.busy) else None
+            locked = phone.locked() if (conn and not working) else None
         except Exception:
             conn = False
             locked = None
@@ -1547,6 +1630,7 @@ class App:
             return
         try:
             env = dict(os.environ)
+            env["ADB"] = self.cfg["adb_path"]           # scrcpy 也用同一個 adb，避免版本不同互相斷線
             icon = resource("line.png")
             if os.path.exists(icon):
                 env["SCRCPY_ICON_PATH"] = icon          # scrcpy 視窗改用 LINE 圖示
@@ -1565,25 +1649,26 @@ class App:
 
     @staticmethod
     def scrcpy_running():
-        try:
-            out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq scrcpy.exe"],
-                                 capture_output=True, creationflags=NO_WIN).stdout
-            return b"scrcpy.exe" in out
-        except Exception:
+        """小幫手的投影視窗是不是已經開著（其他程式開的 scrcpy 不算）"""
+        if os.name != "nt":
             return False
+        import ctypes
+        return bool(ctypes.windll.user32.FindWindowW(None, SCRCPY_TITLE))
 
     def on_close(self):
         try:
-            if self.scrcpy_proc and self.scrcpy_proc.poll() is None:
+            if self.scrcpy_alive():
                 self.scrcpy_proc.terminate()
-            else:
-                subprocess.run(["taskkill", "/IM", "scrcpy.exe", "/F"],
+            else:                                  # 只關小幫手的投影視窗，不動其他程式開的 scrcpy
+                subprocess.run(["taskkill", "/F", "/FI", "IMAGENAME eq scrcpy.exe",
+                                "/FI", f"WINDOWTITLE eq {SCRCPY_TITLE}"],
                                capture_output=True, creationflags=NO_WIN)
         except Exception:
             pass
         try:
-            subprocess.run([self.cfg["adb_path"], "kill-server"], capture_output=True,
-                           timeout=10, creationflags=NO_WIN)
+            phone = Phone(self.cfg["adb_path"], self.log)
+            if not phone.others_online(self.cfg.get("wifi_addr", "")):
+                phone.run("kill-server", timeout=10)
         except Exception:
             pass
         self.root.destroy()
